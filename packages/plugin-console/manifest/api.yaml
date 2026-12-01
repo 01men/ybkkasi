@@ -12,6 +12,9 @@ endpoints:
   - GET /api/platform/info（console.read；插件树/工具目录/集合） · GET /api/overview（console.read；工作台聚合） · GET /api/usage/recent（console.read；全员工作台最近调用自见）
   - GET /api/assets/inventory（资产台账） · POST /api/assets/healthcheck（健康巡检） · GET /api/assets/report（成本报表）
   - GET /api/assets/benefit（成本穿透：内部成本参考 + 单位 DAU 成本，零价快照口径） · GET /api/assets/retire-reasons（下架分析：弃用/下线原因聚合）
+  - GET /api/assets/mine（asset.self；成员视角：按 owner / org / grant / public / admin 五桶归因盘点本人可用资产） · GET /api/assets/scope/options（asset.self；可授权的组织与成员候选）
+  - GET /api/assets/:type/:id/access（asset.self；某资产对当前调用者的可用性与归因，拒绝 403 回显 decisionId） · GET/PUT /api/assets/:type/:id/org（asset.self；归属组织查询 / 变更，负责人限本人部门或平台直属） · PUT /api/assets/:type/:id/owner（asset.self；管理员指定负责人）
+  - GET/POST /api/assets/:type/:id/grants（asset.self；单独授权明细 / 新增授权给部门或成员） · DELETE /api/assets/:type/:id/grants/:grantId（asset.self；撤销授权） · POST /api/assets/:type/:id/offline（asset.self；负责人或管理员下线 / 弃用）
   - GET /api/skills/usage-heatmap（技能热力图：skill × 日 使用矩阵）
   - GET /api/fleet/ledger?type=&search=（usage.read；设计适配 5.2 六类资产统一台账：health/lifecycle/grayPercent/calls30d/tokens30d/cost30d/usageReports30d/trend[14]/dau/autonomy——usage 事件真实聚合，无数据 0/空数组）
   - POST /api/assets/usage-reports（usage.write；资产使用凭证提报：Agent 使用 skill/MCP 后主动上报使用事实，机器主体须已获取该资产——skill install/download、mcp 权限组，幂等键防重，2026-10-31） · GET /api/assets/usage-reports?assetType=&assetKey=&agentId=&from=&to=&limit=（usage.read；凭证流水查询/经营对账）

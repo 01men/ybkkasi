@@ -11,6 +11,8 @@ import { ShareLinkError, SHARE_LINK_TTL_PRESETS } from '../../../plugin-nas/src/
 import { RulesVersionConflictError } from '../../../plugin-nas/src/authz.ts'
 import { t } from '../../../platform-i18n/src/index.ts'
 import type { ConsoleRouteDeps } from './deps.ts'
+import { admitNasFsCall, NasFsDeniedError } from '../../../plugin-nas/src/member-access.ts'
+import { NasMemberAccessDeniedError } from '../../../plugin-nas/src/authz.ts'
 
 export interface NasRouteDeps extends ConsoleRouteDeps {
   /** 权限判定（share-link 等取流自校验通道内的复核点，实现留 createRestGate） */
@@ -239,37 +241,64 @@ export function registerNasRoutes(ctx: Context, deps: NasRouteDeps): void {
     return { imported: results.filter((item) => item.ok).length, results }
   })
 
-  guarded('GET', '/api/nas/:id/fs', 'nas.read', async (exchange) => {
+  /**
+   * 成员文件访问面的准入（C2，2026-12-01，与工具面同口径）：持 nas.read / nas.write 者沿用管理员面；
+   * 仅持 nas.fs.use 的成员须为在册账号、该 NAS 对其可达、且逐路径过数据权限引擎（平台侧强制，
+   * 不受网关观察模式影响）。拒绝一律 403：数据权限拒绝回显裁决编号与原因（留痕在服务层）。
+   */
+  const admitFs = (exchange: HttpExchange, nasId: string, paths: string[], op: 'read' | 'download' | 'write' | 'delete', surface: string): boolean => {
+    try {
+      admitNasFsCall(ctx, caller(exchange), nasId, paths, op, surface)
+      return true
+    } catch (error) {
+      if (error instanceof NasMemberAccessDeniedError) {
+        exchange.fail(403, 'NAS_MEMBER_ACCESS_DENIED', error.message, { decisionId: error.decisionId, decisionReasons: error.decisionReasons })
+        return false
+      }
+      if (error instanceof NasFsDeniedError) {
+        exchange.fail(403, 'NAS_FS_DENIED', error.message)
+        return false
+      }
+      throw error
+    }
+  }
+
+  guarded('GET', '/api/nas/:id/fs', 'nas.read,nas.fs.use', async (exchange) => {
     const id = exchange.params['id']!
     const path = exchange.query.get('path')
+    if (!admitFs(exchange, id, path ? [path] : [], 'read', 'rest:nas.fs.list')) return
     const info = caller(exchange)
     const actor = { id: info.userId ?? info.principalId, name: info.name }
     return path === null || path === '' ? await ctx.nasRegistry.listShares(id, actor) : await ctx.nasRegistry.listFiles(id, path, actor)
   })
 
-  guarded('GET', '/api/nas/:id/fs/info', 'nas.read', async (exchange) => {
+  guarded('GET', '/api/nas/:id/fs/info', 'nas.read,nas.fs.use', async (exchange) => {
     const path = exchange.query.get('path')
     if (!path) throw new Error(t('缺少 path 查询参数'))
+    if (!admitFs(exchange, exchange.params['id']!, [path], 'read', 'rest:nas.fs.info')) return
     const info = caller(exchange)
     return await ctx.nasRegistry.getInfo(exchange.params['id']!, path, { id: info.userId ?? info.principalId, name: info.name })
   })
 
-  guarded('POST', '/api/nas/:id/fs/search', 'nas.read', async (exchange) => {
+  guarded('POST', '/api/nas/:id/fs/search', 'nas.read,nas.fs.use', async (exchange) => {
     const { pattern, path } = body<{ pattern: string; path?: string }>(exchange)
     if (!pattern) throw new Error(t('缺少 pattern'))
+    if (!admitFs(exchange, exchange.params['id']!, [path ?? '/'], 'read', 'rest:nas.fs.search')) return
     const info = caller(exchange)
     return await ctx.nasRegistry.search(exchange.params['id']!, pattern, path ?? '/', { id: info.userId ?? info.principalId, name: info.name })
   })
 
-  guarded('POST', '/api/nas/:id/fs/mkdir', 'nas.write', async (exchange) => {
+  guarded('POST', '/api/nas/:id/fs/mkdir', 'nas.write,nas.fs.use', async (exchange) => {
     const { path } = body<{ path: string }>(exchange)
+    if (!admitFs(exchange, exchange.params['id']!, [path], 'write', 'rest:nas.fs.mkdir')) return
     const info = caller(exchange)
     const result = await ctx.nasRegistry.mkdir(exchange.params['id']!, path, { id: info.userId ?? info.principalId, name: info.name })
     return result
   })
 
-  guarded('POST', '/api/nas/:id/fs/rename', 'nas.write', async (exchange) => {
+  guarded('POST', '/api/nas/:id/fs/rename', 'nas.write,nas.fs.use', async (exchange) => {
     const { path, newName } = body<{ path: string; newName: string }>(exchange)
+    if (!admitFs(exchange, exchange.params['id']!, [path], 'write', 'rest:nas.fs.rename')) return
     const info = caller(exchange)
     const result = await ctx.nasRegistry.rename(exchange.params['id']!, path, newName, { id: info.userId ?? info.principalId, name: info.name })
     // 所有权随重命名改写（含子树前缀）。
@@ -282,8 +311,9 @@ export function registerNasRoutes(ctx: Context, deps: NasRouteDeps): void {
     return result
   })
 
-  guarded('POST', '/api/nas/:id/fs/delete', 'nas.write', async (exchange) => {
+  guarded('POST', '/api/nas/:id/fs/delete', 'nas.write,nas.fs.use', async (exchange) => {
     const { paths } = body<{ paths: string[] }>(exchange)
+    if (!admitFs(exchange, exchange.params['id']!, Array.isArray(paths) ? paths : [paths], 'delete', 'rest:nas.fs.delete')) return
     const info = caller(exchange)
     const result = await ctx.nasRegistry.delete(exchange.params['id']!, Array.isArray(paths) ? paths : [paths], { id: info.userId ?? info.principalId, name: info.name })
     // 所有权随删除移除（含子树）。
@@ -295,13 +325,14 @@ export function registerNasRoutes(ctx: Context, deps: NasRouteDeps): void {
     return result
   })
 
-  guarded('POST', '/api/nas/:id/fs/upload', 'nas.write', async (exchange) => {
+  guarded('POST', '/api/nas/:id/fs/upload', 'nas.write,nas.fs.use', async (exchange) => {
     // 安全审查 P0-04：HTTP 面不再接受 localFile（服务器本地路径）——该形态让 NAS 写权限
     // 持有者驱动平台进程读取任意本地文件并外传。REST 面只收内容（contentBase64）；
     // 服务层 localFile 保留给平台内部链路（受 assertLocalFileInScope 边界约束）。
     const input = body<{ localFile?: string; contentBase64?: string; destPath: string }>(exchange)
     if (input.localFile) throw new Error(t('HTTP 上传不接受 localFile（服务器本地路径），请改用 contentBase64 传内容'))
     if (!input.contentBase64) throw new Error(t('缺少 contentBase64'))
+    if (!admitFs(exchange, exchange.params['id']!, [input.destPath], 'write', 'rest:nas.fs.upload')) return
     const info = caller(exchange)
     const buffer = Buffer.from(input.contentBase64, 'base64')
     const result = await ctx.nasRegistry.uploadFile(exchange.params['id']!, {
@@ -318,8 +349,9 @@ export function registerNasRoutes(ctx: Context, deps: NasRouteDeps): void {
     return result
   })
 
-  guarded('POST', '/api/nas/:id/fs/download', 'nas.read', async (exchange) => {
+  guarded('POST', '/api/nas/:id/fs/download', 'nas.read,nas.fs.use', async (exchange) => {
     const { path } = body<{ path: string }>(exchange)
+    if (!admitFs(exchange, exchange.params['id']!, [path], 'download', 'rest:nas.fs.download')) return
     const info = caller(exchange)
     return await ctx.nasRegistry.downloadFile(exchange.params['id']!, path, { id: info.userId ?? info.principalId, name: info.name })
   })

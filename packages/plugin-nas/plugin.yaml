@@ -12,3 +12,4 @@ permissions:
   - nas.authz.read
   - nas.authz.write
   - nas.authz.check
+  - nas.fs.use

@@ -30,6 +30,9 @@ export interface UnifiedPrincipal {
   kind: 'human' | 'agent' | 'app' | 'platform-service'
   userId?: string; agentId?: string; appId?: string
   orgId?: string; tenantId?: string
+  /** 组织归属数组（C1，additive）：人类 = 主归属 orgId + 兼任 primaryOrgId；机器 = 所绑定资源的归属组织。
+   *  orgId 保持单值（既有消费面零感知），需要「主体属于哪些组织」的新消费面读 orgIds。 */
+  orgIds?: string[]
   authMethod: UnifiedAuthMethod
   tokenId: string                    // = token.jti
   scopes: string[]
@@ -45,7 +48,7 @@ export interface UnifiedPrincipal {
 /** 身份反查端口（宿主装配：console 用 authn.principals / iam / resourceCore 实现）。 */
 export interface PrincipalLookups {
   principalOf(id: string): Promise<{ refType?: string; refId?: string; name?: string; type: string } | null>
-  orgOf(ref: { kind: 'user' | 'agent' | 'app'; id: string }): Promise<{ orgId?: string; tenantId?: string } | null>
+  orgOf(ref: { kind: 'user' | 'agent' | 'app'; id: string }): Promise<{ orgId?: string; tenantId?: string; orgIds?: string[] } | null>
 }
 
 /** plugin-authn VerifiedPrincipal 的最小结构投影（避免 platform-core 反向依赖业务插件）。 */
@@ -144,7 +147,7 @@ export async function resolveUnifiedPrincipal(
   if (kind === 'app' && vp.principal.refId) ids.appId = vp.principal.refId
 
   // 组织归属：human 按 userId、agent/app 按资源 id 反查（platform-service 不反查）
-  let org: { orgId?: string; tenantId?: string } | null = null
+  let org: { orgId?: string; tenantId?: string; orgIds?: string[] } | null = null
   if (kind === 'human' || kind === 'agent' || kind === 'app') {
     const id = vp.principal.refId ?? vp.principal.id
     org = await lookups.orgOf({ kind, id } as { kind: 'user' | 'agent' | 'app'; id: string }).catch(() => null)
@@ -168,6 +171,7 @@ export async function resolveUnifiedPrincipal(
     kind,
     ...ids,
     ...(org?.orgId !== undefined ? { orgId: org.orgId } : {}),
+    ...(org?.orgIds && org.orgIds.length > 0 ? { orgIds: [...org.orgIds] } : org?.orgId !== undefined ? { orgIds: [org.orgId] } : {}),
     ...(org?.tenantId !== undefined ? { tenantId: org.tenantId } : {}),
     authMethod: options.authMethod ?? authMethodOf(vp.token.issuedBy),
     tokenId: vp.token.jti,
@@ -290,8 +294,8 @@ export function humanDelegatorOf(p: UnifiedPrincipal): { userId: string; name?: 
 export interface PrincipalLookupHost {
   /** authn.principals().get(id) */
   principalsGet(id: string): { refType?: string; refId?: string; name?: string; type: string } | undefined
-  /** iam.users().get(id) */
-  iamUserGet(id: string): { orgId?: string } | undefined
+  /** iam.users().get(id)（primaryOrgId = 兼任组织，C1 起随组织数组透出） */
+  iamUserGet(id: string): { orgId?: string; primaryOrgId?: string } | undefined
   /** resourceCore.get(kind, id) */
   resourceGet(kind: 'agent' | 'app', id: string): { orgId?: string } | undefined
   /** iam.tenantOfOrg(orgId) */
@@ -308,7 +312,8 @@ export function lookupsFromHost(host: PrincipalLookupHost): PrincipalLookups {
       if (ref.kind === 'user') {
         const user = host.iamUserGet(ref.id)
         if (!user) return null
-        return { orgId: user.orgId, tenantId: host.tenantOfOrg(user.orgId) }
+        const orgIds = [user.orgId, user.primaryOrgId].filter((orgId): orgId is string => Boolean(orgId))
+        return { orgId: user.orgId, tenantId: host.tenantOfOrg(user.orgId), ...(orgIds.length > 1 ? { orgIds } : {}) }
       }
       const resource = host.resourceGet(ref.kind, ref.id)
       if (!resource?.orgId) return null

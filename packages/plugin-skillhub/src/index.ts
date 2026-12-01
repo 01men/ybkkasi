@@ -18,6 +18,8 @@ import {
 } from '../../platform-core/src/index.ts'
 import { t } from '../../platform-i18n/src/index.ts'
 import * as skillhubTools from './tools.ts'
+import * as skillhubScopeAdapter from './scope-adapter.ts'
+import { purgeAssetGrants } from '../../plugin-resource-core/src/asset-scope.ts'
 
 // ---------------------------------------------------------------------------
 // 数据模型
@@ -122,6 +124,9 @@ export interface SkillViewer {
   /** 管理面：平台超管 / skill.approve / skill.publish 持有者。 */
   privileged: boolean
 }
+
+/** Skill 取用（下载 / 取包）的计量主体类型：机器主体按凭证关联资源归因（agent: / app:），不冒充个人。 */
+export type SkillFetchSubject = 'user' | 'agent' | 'app'
 
 /** 可选服务软读：独立宿主与自测迷你装配下服务可能缺席，缺席按「无」处理而不是抛错。 */
 export function softRead<T>(ctx: Context, key: string): T | undefined {
@@ -233,20 +238,14 @@ export class SkillHubService extends Service {
   }
 
   /**
-   * 调用方身份 → 可见性裁决投影。组织一律由令牌身份反查：人类取账号主归属与兼任组织，
-   * 机器取凭证关联资源的归属组织；再并入各自祖先链（向下共享：Skill 指定的组织落在
-   * 调用者部门的上级链上即对其可用，上级部门默认看不到下级部门指定的 Skill）。
+   * 调用方身份 → 可见性裁决投影。组织可达范围统一走 resourceCore.actorOrgScope（C1 单点）：
+   * 人类取账号主归属与兼任组织，机器取凭证关联资源的归属组织，再并入各自上级链
+   * （向下共享：Skill 指定的组织落在调用者部门的上级链上即对其可用，上级部门默认看不到下级部门指定的 Skill）。
    */
   viewerOf(actor: SkillActor): SkillViewer {
-    const iam = softRead<IamLike>(this.ctx, 'iam')
-    const orgScope = new Set<string>()
-    for (const orgId of this.orgIdsOf(actor)) {
-      orgScope.add(orgId)
-      for (const ancestor of iam?.orgAncestorIds?.(orgId) ?? []) orgScope.add(ancestor)
-    }
     return {
       actorId: actor.userId ?? actor.principalId,
-      orgScope: [...orgScope],
+      orgScope: this.ctx.resourceCore.actorOrgScope(actor),
       privileged: this.isPrivileged(actor.permissions),
     }
   }
@@ -557,8 +556,13 @@ export class SkillHubService extends Service {
    * 重新手动上传当前已发布版本的 skill.zip 资源包：原地替换（版本号不变），
    * storage=nas 时按上架同链路重传 NAS（fail-closed），local 时仅更新内联包与登记。
    * 仅作者本人或管理员可操作；替换后下载/安装取到的即是新包（packageBufferOf 优先 packageBase64）。
+   *
+   * 重扫（C3，2026-12-01）：此前原地替换既不重扫也不重审——工具面开放后等于绕过静态扫描的通道。
+   * 现可随包提交新的 SKILL.md 全文（opts.content）：先按上架同一套规则扫描，阻断级发现直接拒绝
+   * （原包不动）；通过才替换，并把新全文与扫描发现写回该版本，警告级发现把风险等级升为 high
+   * （需要安全加签的高风险语义）。不传 content 时保持「仅换包」的既有行为（REST 兼容）。
    */
-  async replacePackage(skillId: string, packageBase64: string, actor: { id: string; name: string }, opts?: { asAdmin?: boolean }): Promise<SkillRecord> {
+  async replacePackage(skillId: string, packageBase64: string, actor: { id: string; name: string }, opts?: { asAdmin?: boolean; content?: string }): Promise<SkillRecord> {
     const skill = this.requireSkill(skillId)
     if (skill.authorId !== actor.id && opts?.asAdmin !== true) {
       throw new Error(t('仅 Skill 作者或平台管理员可更新该 Skill 资源包'))
@@ -566,6 +570,17 @@ export class SkillHubService extends Service {
     validatePackageBase64(packageBase64)
     const target = skill.versions.find((item) => item.version === skill.currentVersion && item.status === 'published')
     if (!target) throw new Error(t('当前版本 {version} 不存在已发布产物，无法替换资源包', { version: skill.currentVersion }))
+    // 随包提交的 SKILL.md 先过静态扫描：阻断级拒绝，原包与原内容保持不变
+    let rescan: { content: string; findings: ScanFinding[]; hasWarn: boolean } | undefined
+    if (opts?.content !== undefined) {
+      const content = String(opts.content)
+      if (!content.trim()) throw new Error(t('SKILL.md 内容不能为空'))
+      const findings = scanContent(content)
+      if (findings.some((finding) => finding.level === 'block')) {
+        throw new Error(t('新包的 SKILL.md 静态扫描发现阻断级问题，资源包未更新：{reason}', { reason: findings.filter((finding) => finding.level === 'block').map((finding) => finding.message).join('；') }))
+      }
+      rescan = { content, findings, hasWarn: findings.some((finding) => finding.level === 'warn') }
+    }
     const sizeBytes = Buffer.from(packageBase64, 'base64').length
     let packageInfo: SkillPackageInfo = { ...(target.package ?? { storage: 'local' as const }), sizeBytes, uploadedAt: new Date().toISOString() }
     const storage = this.ctx.nasRegistry.getSkillStorage()
@@ -586,11 +601,18 @@ export class SkillHubService extends Service {
       }
     }
     const versions = skill.versions.map((item) =>
-      item.version === target.version ? { ...item, packageBase64, package: packageInfo } : item)
-    const updated = this.skills().update(skillId, { versions: versions as SkillVersion[] })
+      item.version === target.version
+        ? { ...item, packageBase64, package: packageInfo, ...(rescan ? { content: rescan.content, findings: rescan.findings } : {}) }
+        : item)
+    const updated = this.skills().update(skillId, {
+      versions: versions as SkillVersion[],
+      // 重扫出现警告级发现 → 风险等级升为 high（需要安全加签的语义）；无警告时保持原等级
+      ...(rescan?.hasWarn && skill.riskLevel !== 'high' ? { riskLevel: 'high' as const } : {}),
+    })
     this.ctx.platformBus.emit(PlatformEvents.SkillPackageReplaced, {
       skillId, name: updated.name, version: target.version, actor: actor.name, actorId: actor.id,
       asAdmin: opts?.asAdmin === true, storage: packageInfo.storage, sizeBytes: packageInfo.sizeBytes,
+      ...(rescan ? { rescanned: true, findings: rescan.findings.length, hasWarn: rescan.hasWarn } : { rescanned: false }),
       type: 'skill', slug: updated.slug,
     })
     return updated
@@ -644,28 +666,31 @@ export class SkillHubService extends Service {
     }
     for (const record of this.downloads().find((item) => item.skillId === skillId)) this.downloads().remove(record.id)
     this.skills().remove(skillId)
+    // C1：联动清理该资产的单独授权记录
+    purgeAssetGrants(this.ctx, 'skill', skillId)
   }
 
   // -- 下载 / 安装 --------------------------------------------------------
 
-  download(skillId: string, version: string, user: { id: string; name: string }): { content: string } {
+  /** 取用计量主体类型（C3）：机器主体按凭证关联资源归因（agent: / app:），不冒充个人。 */
+  download(skillId: string, version: string, user: { id: string; name: string }, opts?: { subjectType?: SkillFetchSubject }): { content: string } {
     const skill = this.requireSkill(skillId)
     const target = skill.versions.find((item) => item.version === version && item.status === 'published')
     if (!target) throw new Error(t('已发布版本不存在：{version}', { version }))
     const record = this.downloads().insert({ id: newId('dwl'), skillId, version, userId: user.id, userName: user.name })
     this.skills().update(skillId, { stats: { ...skill.stats, downloads: skill.stats.downloads + 1 } })
-    this.meterSkillUsage(skill, 'downloads', `skill:dl:${record.id}`, `user:${user.id}`)
+    this.meterSkillUsage(skill, 'downloads', `skill:dl:${record.id}`, `${opts?.subjectType ?? 'user'}:${user.id}`)
     return { content: target.content }
   }
 
   /** 包获取留痕（2026-11-02）：skill.zip 直下（GET /package）与 SKILL.md 下载同口径登记
    *  下载流水 + 统计 + 计量——此前包直下零留痕，使用凭证/授权判定（asset-reports skillGranted）
    *  依赖 downloads 流水，漏记会导致「已获取但报未授权」。 */
-  recordPackageFetch(skillId: string, version: string, user: { id: string; name: string }): void {
+  recordPackageFetch(skillId: string, version: string, user: { id: string; name: string }, opts?: { subjectType?: SkillFetchSubject }): void {
     const skill = this.requireSkill(skillId)
     const record = this.downloads().insert({ id: newId('dwl'), skillId, version, userId: user.id, userName: user.name })
     this.skills().update(skillId, { stats: { ...skill.stats, downloads: skill.stats.downloads + 1 } })
-    this.meterSkillUsage(skill, 'downloads', `skill:dl:${record.id}`, `user:${user.id}`)
+    this.meterSkillUsage(skill, 'downloads', `skill:dl:${record.id}`, `${opts?.subjectType ?? 'user'}:${user.id}`)
   }
 
   /** 安装到 Agent：登记依赖关系（资源依赖图自动回填）。 */
@@ -847,4 +872,6 @@ export const inject = ['opsStorage', 'platformBus', 'resourceCore', 'audit', 'na
 export function apply(ctx: Context) {
   ctx.plugin(SkillHubService)
   ctx.plugin(skillhubTools)
+  // 资产归属与授权底座接入（C1）
+  ctx.plugin(skillhubScopeAdapter)
 }

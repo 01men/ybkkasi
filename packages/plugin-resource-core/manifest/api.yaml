@@ -1,6 +1,13 @@
 # OpenAPI 摘要（REST + 工具 + 服务键）—— CLI/Skill/Web 三端对齐的唯一事实源
 plugin: dsh-plugin-resource-core
 base: /api
+tools:
+  - my_assets
+  - asset_detail
+  - asset_grant
+  - asset_revoke
+  - asset_update
+  - asset_offline
 endpoints:
   - GET  /api/agents            # 底座驱动的资源列表（schema 随响应返回）
   - POST /api/agents            # resourceCore.create(agent)
@@ -11,3 +18,6 @@ services:
   - key: resourceCore
     access: ctx.resourceCore
     description: 属性 schema 引擎 + 生命周期状态机 + 依赖图（topology/impact）
+  - key: assetScope
+    access: ctx.assetScope
+    description: 资产归属与授权底座（C1）：负责人 / 全员可见 / 归属组织（向下共享）/ 单独授权 / 管理员兜底的关系判定、授权记录、归属与负责人变更、成员视角盘点

@@ -6,5 +6,6 @@ depends: ['dsh-plugin-platform-core']
 provides:
   services:
     - resourceCore
+    - assetScope
 permissions:
-  []
+  - asset.self

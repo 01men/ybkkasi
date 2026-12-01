@@ -4,9 +4,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { HttpExchange, WorkforcePolicyRegistry } from '../../../platform-core/src/index.ts'
-import { newId, PlatformEvents } from '../../../platform-core/src/index.ts'
-import { AgentAccessDeniedError, AgentRegistryService } from '../../../plugin-agent/src/index.ts'
-import { nonbillableUsage } from '../../../plugin-usage/src/index.ts'
+import { AgentAccessDeniedError, AgentRegistryService, InvokeTargetError } from '../../../plugin-agent/src/index.ts'
 import { t } from '../../../platform-i18n/src/index.ts'
 import type { ConsoleRouteDeps } from './deps.ts'
 import { scopedOrgFilterOf } from './iam.ts'
@@ -195,81 +193,26 @@ export function registerAgentRoutes(ctx: Context, deps: AgentRouteDeps): void {
       exchange.fail(400, 'BAD_REQUEST', t('message 必填（A2A 点名调用内容）'))
       return
     }
-    const ref = exchange.params['id']!
-    const agent = ctx.resourceCore.get('agent', ref) ?? ctx.resourceCore.bySlug('agent', ref)
-    if (!agent) {
-      exchange.fail(404, 'NOT_FOUND', t('Agent 不存在：{id}', { id: ref }))
-      return
-    }
-    if (agent.status !== 'online') {
-      exchange.fail(400, 'BAD_REQUEST', t('Agent 未上线（{status}），A2A 仅对 online 开放', { status: agent.status }))
-      return
-    }
-    const attrs = agent.attrs as Record<string, unknown>
-    const model = String(attrs.model ?? '')
-    if (!model) return { ok: false, reason: t('Agent 未配置模型（model 属性为空）') }
+    // C7：实现下沉到 agentRegistry.invokeNamed——REST 与工具面 agent_invoke 共用同一份
+    // （目标级关系裁决 → 模型网关单轮应答 → 计量 / 审计 / 事件）；此处只做传输语义映射。
     const info = caller(exchange)
-    // A4：点名调用加目标级关系裁决。agent.a2a.invoke 在每个 Agent 凭证的默认 scopes 里，
-    // 此前任一 Agent 凭证都能点名任意 online Agent；现要求负责人 / 绑定用户 / 归属组织成员 / 管理员。
-    let decision: { relation: string; decisionId: string; decisionReasons: string[] }
     try {
-      decision = ctx.agentRegistry.assertCallable(agent.id, info)
+      return await ctx.agentRegistry.invokeNamed(exchange.params['id']!, input, info, {
+        modelGateway: ctx.modelGateway,
+        callerOrgId: info.userId ? ctx.iam.users().get(info.userId)?.orgId : undefined,
+        describeManagedAgent: describeManagedAgentSafe,
+      })
     } catch (error) {
-      if (!(error instanceof AgentAccessDeniedError)) throw error
-      exchange.fail(403, 'FORBIDDEN', error.message, { decisionId: error.decisionId, decisionReasons: error.decisionReasons })
-      return
-    }
-    const orgId = (info.userId ? ctx.iam.users().get(info.userId)?.orgId : undefined) ?? agent.orgId ?? ''
-    const subject = info.refType === 'agent' && info.refId ? `agent:${info.refId}` : (info.userId ? `user:${info.userId}` : `a2a:${info.principalId}`)
-    const dataClass = input.dataClass === 'public' || input.dataClass === 'internal' || input.dataClass === 'secret' ? input.dataClass : undefined
-    const systemPrompt = String(attrs.systemPrompt ?? `你是企业数字同事「${agent.name}」。${String(attrs.description ?? '')}`)
-    // V16/D08 分型探测：目标 agent 命中受管员工 → 响应 additive 透出 workforce 标注（问答 ≠ 任务执行）
-    const managed = await describeManagedAgentSafe(agent.id)
-    const workforce = managed ? { managed: true, employeeId: managed.employeeId, notice: t('问答结果，不构成任务执行或交付验收') } : undefined
-    try {
-      const result = await ctx.modelGateway.invoke({
-        model,
-        orgId,
-        subject,
-        ...(dataClass ? { dataClass } : {}),
-        messages: [
-          { role: 'system', content: input.contextNote ? `${systemPrompt}\n\n${input.contextNote}` : systemPrompt },
-          { role: 'user', content: input.message },
-        ],
-      })
-      try {
-        // V16 计量口径：A2A 属「协作/问答」面（nonbillable calls 快照），不计任务完成、不进
-        // agentRegistry 任务/执行口径（metrics-report 的 sessions 与执行中枢验收是另一条链）。
-        ctx.usage.record(nonbillableUsage({
-          org: orgId, subject, principal: orgId ? `org:${orgId}` : 'platform', resource: `agent:${agent.id}`,
-          idempotency_key: `a2a:${agent.id}:${info.principalId}:${newId('a2a')}`,
-        }))
-      } catch { /* 计量面缺席不阻塞 A2A */ }
-      ctx.audit.record({
-        type: 'invoke', actorType: info.kind === 'human' ? 'human' : 'machine', actorId: subject, actorName: info.name,
-        action: 'agent.a2a.invoke', resourceType: 'agent', resourceId: agent.id, resourceName: agent.name,
-        result: 'ok', detail: `runtime=${String(attrs.runtime ?? 'dsh')} autonomy=${String(attrs.autonomy ?? 'A0')} model=${result.model} relation=${decision.relation} decisionId=${decision.decisionId}${workforce ? t('；workforce=受管员工({employeeId})，{notice}', { employeeId: workforce.employeeId, notice: workforce.notice }) : ''}`,
-      })
-      ctx.platformBus.emit(PlatformEvents.AgentA2aInvoked, {
-        agentId: agent.id, slug: agent.slug, from: subject, model: result.model,
-        autonomy: String(attrs.autonomy ?? 'A0'), runtime: String(attrs.runtime ?? 'dsh'),
-        ...(workforce ? { workforce } : {}),
-      })
-      return {
-        ok: true, reply: result.content, model: result.model,
-        autonomy: String(attrs.autonomy ?? 'A0'), runtime: String(attrs.runtime ?? 'dsh'),
-        inputTokens: result.inputTokens, outputTokens: result.outputTokens,
-        // V16/D08 additive 分型字段：命中受管数字员工才出现（legacy 路径无此键，消费方向后兼容）
-        ...(workforce ? { workforce } : {}),
+      if (error instanceof InvokeTargetError) {
+        exchange.fail(error.status, error.status === 404 ? 'NOT_FOUND' : 'BAD_REQUEST', error.message)
+        return
       }
-    } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error)
-      ctx.audit.record({
-        type: 'invoke', actorType: info.kind === 'human' ? 'human' : 'machine', actorId: subject, actorName: info.name,
-        action: 'agent.a2a.invoke', resourceType: 'agent', resourceId: agent.id, resourceName: agent.name,
-        result: 'error', detail: t('失败：{reason}', { reason }) + ` relation=${decision.relation} decisionId=${decision.decisionId}`,
-      })
-      return { ok: false, reason, autonomy: String(attrs.autonomy ?? 'A0'), runtime: String(attrs.runtime ?? 'dsh') }
+      if (error instanceof AgentAccessDeniedError) {
+        // A4：点名调用的目标级关系裁决——不可达 403 并回显裁决编号与原因（留痕在服务层）
+        exchange.fail(403, 'FORBIDDEN', error.message, { decisionId: error.decisionId, decisionReasons: error.decisionReasons })
+        return
+      }
+      throw error
     }
   })
 

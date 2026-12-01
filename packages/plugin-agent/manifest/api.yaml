@@ -17,6 +17,7 @@ tools:
   - agent_bind_user
   - agent_register
   - agent_transition
+  - agent_invoke
 services:
   - key: agentRegistry
     access: ctx.agentRegistry

@@ -21,6 +21,8 @@ import {
 } from '../../platform-core/src/index.ts'
 import { t } from '../../platform-i18n/src/index.ts'
 import * as mcpTools from './tools.ts'
+import * as mcpScopeAdapter from './scope-adapter.ts'
+import { purgeAssetGrants } from '../../plugin-resource-core/src/asset-scope.ts'
 import { McpToolRiskRegistry } from './risk-registry.ts'
 import { SecretBroker, sensitiveHeaderKeys } from './secret-broker.ts'
 
@@ -132,6 +134,9 @@ export interface McpServiceRecord extends RecordBase {
   headers?: Record<string, string>
   orgId: string
   owner: string
+  /** 负责人（C1，additive）：登记人的用户 id / 主体 id，资产归属底座的归属锚点。owner 只是显示名。
+   *  存量记录没有该字段 = 没有负责人——底座不按部门放开，需管理员经 asset_update(ownerId) 指定。 */
+  ownerId?: string
   // -- 治理字段（W1-T2，契约 §5，additive；存量记录由 ensureGovernanceMigration 启动补默认值） --
   /** 归属实体：缺省 {type:'platform'}（平台占位，治理待办 unowned；指派走 REST owner-entity 端点）。 */
   ownerEntity: McpOwnerEntity
@@ -473,6 +478,8 @@ export class McpService extends Service {
     mode?: McpServiceRecord['mode']
     orgId: string
     owner: string
+    /** 负责人（C1）：登记人用户 id / 主体 id；缺省不写（存量语义 = 无负责人）。 */
+    ownerId?: string
     tools?: McpToolSpec[]
     headers?: Record<string, string>
     stability?: number
@@ -510,6 +517,7 @@ export class McpService extends Service {
       ...(input.headers ? { headers: input.headers } : {}),
       orgId: input.orgId,
       owner: input.owner,
+      ...(input.ownerId ? { ownerId: input.ownerId } : {}),
       // 契约 §5 缺省值在写入侧一次补齐（治理摘要/迁移均按字段存在性判定，不依赖读侧兜底）
       ownerEntity: governance.ownerEntity ?? { type: 'platform' },
       exposureMode: governance.exposureMode ?? 'gateway',
@@ -718,7 +726,7 @@ export class McpService extends Service {
    * 解析 → 注册外部服务（exec=real）→ initialize+tools/list 自动发现工具 →（可选）验证并上线。
    * 单条目失败不阻断其余条目；远端不可达时保留草稿并回传原因。
    */
-  async importServices(input: { config: string | object; orgId: string; owner: string; autoDeploy?: boolean }): Promise<{
+  async importServices(input: { config: string | object; orgId: string; owner: string; ownerId?: string; autoDeploy?: boolean }): Promise<{
     imported: number
     results: McpImportResult[]
   }> {
@@ -750,6 +758,7 @@ export class McpService extends Service {
           exec: 'real',
           orgId: input.orgId,
           owner: input.owner,
+          ...(input.ownerId ? { ownerId: input.ownerId } : {}),
           ...(Object.keys(keptHeaders).length > 0 ? { headers: keptHeaders } : {}),
           // M0 数据面桥接打标：连接器网关导入的 MCP 服务带治理降级徽章（§2.11）
           ...(bridgedFrom ? { bridgeFrom: String(bridgedFrom) } : {}),
@@ -891,6 +900,8 @@ export class McpService extends Service {
       this.secretBrokerRef?.delete(id)
     } catch { /* 单测宿主无数据目录等场景不阻断删除主流程 */ }
     this.services().remove(id)
+    // C1：联动清理该资产的单独授权记录
+    purgeAssetGrants(this.ctx, 'mcp', id)
   }
 
   // -- 健康探活 -----------------------------------------------------------
@@ -1223,7 +1234,42 @@ export class McpService extends Service {
       })
       if (hit) grants.push(policy)
     }
+    // 归属通道（C1）：显式权限组之后追加隐式策略——同样经 decideTool 裁决，allowedTools 与
+    // 只读约束不被绕过（没有第二份裁决逻辑）。详见 ownershipPolicyOf。
+    const owned = this.ownershipPolicyOf(caller, this.services().get(serviceId))
+    if (owned) grants.push(owned)
     return grants
+  }
+
+  /**
+   * 归属通道的隐式策略（C1，2026-12-01）：负责人、归属组织成员（向下共享）与被单独授权者对服务可达。
+   *   - 负责人：全部工具，不设只读约束；
+   *   - 归属组织成员 / 被授权者：只读（写类工具仍须显式权限组）；
+   *   - 排在显式权限组之后：显式授权的 allowedTools / readOnly 约束先判，优先级更高；
+   *   - 管理员不在此放行（调用授权仍由权限组决定，与既有口径一致）；
+   *   - 没有 owner 的存量服务不走归属通道（底座 relationOf 已按「无负责人不按部门放开」处理）。
+   * assetScope 为可选依赖（软读），缺席时行为与此前一致。
+   */
+  private ownershipPolicyOf(caller: InvokeCaller, service: McpServiceRecord | undefined): ToolPolicy | undefined {
+    if (!service) return undefined
+    let scope: { access(type: string, id: string, actor: Record<string, unknown>): { allowed: boolean; relation?: string } } | undefined
+    try {
+      scope = (this.ctx as { reflect?: { get(name: string, strict?: boolean): unknown } }).reflect?.get('assetScope', false) as typeof scope
+    } catch {
+      scope = undefined
+    }
+    if (!scope) return undefined
+    const verdict = scope.access('mcp', service.id, {
+      kind: caller.type === 'user' ? 'human' : 'machine',
+      principalId: caller.id,
+      ...(caller.type === 'user' ? { userId: caller.id } : {}),
+      refType: caller.type,
+      refId: caller.id,
+      name: caller.name,
+      permissions: [],
+    })
+    if (!verdict.allowed || !verdict.relation || verdict.relation === 'admin' || verdict.relation === 'public') return undefined
+    return { allowedTools: '*', constraints: verdict.relation === 'owner' ? {} : { readOnly: true } }
   }
 
   /**
@@ -1243,6 +1289,14 @@ export class McpService extends Service {
       return { ok: true, readOnly: Boolean(policy.constraints.readOnly) }
     }
     return { ok: false, reason: t('工具 {tool} 不在授权列表中', { tool: tool.name }) }
+  }
+
+  /**
+   * 服务对调用者是否可达（权限组命中 ∪ 归属通道）：mcp_service_list 等清单出口的过滤依据，
+   * 与 authorize() 同源（matchedPolicies 共用）。管理员视角不走此过滤（清单全量）。
+   */
+  reachableBy(caller: InvokeCaller, service: McpServiceRecord): boolean {
+    return this.matchedPolicies(caller, service.id).length > 0
   }
 
   /** 授权检查：返回可用的策略上下文或拒绝原因。 */
@@ -2165,6 +2219,8 @@ export function apply(ctx: Context) {
   // ctx.secretBroker 键由 declare module 供宿主/根上下文使用）
   registry.attachSecretBroker(new SecretBroker(ctx))
   ctx.plugin(mcpTools)
+  // 资产归属与授权底座接入（C1）
+  ctx.plugin(mcpScopeAdapter)
   // L4 审批执行器：mcp.offline 审批通过后自动执行下线
   ctx.effect(() => ctx.audit.registerExecutor('mcp.offline', async (payload) => {
     const serviceId = String(payload.serviceId)

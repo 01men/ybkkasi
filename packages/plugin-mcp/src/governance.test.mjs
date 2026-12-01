@@ -219,15 +219,30 @@ test('SecretBroker 密钥文件权限：目录 0700 / 文件 0600；业务集合
 
 test('SecretBroker env: 形态：取进程环境变量；缺失 resolve 返回 null 并留一次审计；拒绝携明文', () => {
   const { broker, events } = makeHarness()
-  assert.throws(() => broker.put({ serviceId: 'mcp-e1', credentialRef: 'env:MCP_TEST_GOV_TOKEN', headerName: 'Authorization', secret: 'should-fail' }), /不落明文/)
-  broker.put({ serviceId: 'mcp-e1', credentialRef: 'env:MCP_TEST_GOV_TOKEN', headerName: 'Authorization' })
-  process.env.MCP_TEST_GOV_TOKEN = 'env-resolved-7'
-  assert.equal(broker.resolve('mcp-e1')[0].secret, 'env-resolved-7')
-  delete process.env.MCP_TEST_GOV_TOKEN
-  assert.equal(broker.resolve('mcp-e1'), null)
-  const missing = events.filter((item) => item.name === 'mcp.secret.access' && item.payload.result === 'missing')
-  assert.equal(missing.length, 1, 'env 缺失记一次访问审计')
-  assert.ok(!JSON.stringify(missing[0].payload).includes('env-resolved-7'))
+  // P1-04（2026-10-31）：env: 引用须在 MCP_ENV_SECRET_ALLOWLIST 显式登记（缺省为空 = fail-closed 全部拒绝），
+  // 本用例自行登记并在结束时还原，不依赖运行环境
+  const previousAllowlist = process.env.MCP_ENV_SECRET_ALLOWLIST
+  process.env.MCP_ENV_SECRET_ALLOWLIST = 'MCP_TEST_GOV_TOKEN'
+  try {
+    assert.throws(() => broker.put({ serviceId: 'mcp-e1', credentialRef: 'env:MCP_TEST_GOV_TOKEN', headerName: 'Authorization', secret: 'should-fail' }), /不落明文/)
+    broker.put({ serviceId: 'mcp-e1', credentialRef: 'env:MCP_TEST_GOV_TOKEN', headerName: 'Authorization' })
+    process.env.MCP_TEST_GOV_TOKEN = 'env-resolved-7'
+    assert.equal(broker.resolve('mcp-e1')[0].secret, 'env-resolved-7')
+    delete process.env.MCP_TEST_GOV_TOKEN
+    assert.equal(broker.resolve('mcp-e1'), null)
+    const missing = events.filter((item) => item.name === 'mcp.secret.access' && item.payload.result === 'missing')
+    assert.equal(missing.length, 1, 'env 缺失记一次访问审计')
+    assert.ok(!JSON.stringify(missing[0].payload).includes('env-resolved-7'))
+    // 白名单外的 env: 引用按「凭证缺失」处理（不注入），并留访问审计
+    process.env.MCP_TEST_GOV_TOKEN = 'env-resolved-7'
+    process.env.MCP_ENV_SECRET_ALLOWLIST = ''
+    assert.equal(broker.resolve('mcp-e1'), null, '未登记白名单的 env: 引用不注入')
+    assert.equal(events.filter((item) => item.name === 'mcp.secret.access' && item.payload.result === 'missing').length, 2)
+    delete process.env.MCP_TEST_GOV_TOKEN
+  } finally {
+    if (previousAllowlist === undefined) delete process.env.MCP_ENV_SECRET_ALLOWLIST
+    else process.env.MCP_ENV_SECRET_ALLOWLIST = previousAllowlist
+  }
 })
 
 test('SecretBroker unsupported 前缀：vault:/external: 登记与取值均抛 CREDENTIAL_BROKER_UNSUPPORTED', () => {

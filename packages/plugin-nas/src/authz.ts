@@ -85,6 +85,19 @@ export class RulesVersionConflictError extends Error {
   }
 }
 
+/** 成员文件访问面被拒（C2）：REST 层映射 403 并回显裁决编号与原因；拒绝事实已在服务层留痕。 */
+export class NasMemberAccessDeniedError extends Error {
+  readonly code = 'NAS_MEMBER_ACCESS_DENIED'
+  readonly decisionId: string
+  readonly decisionReasons: string[]
+  constructor(message: string, decisionId: string, decisionReasons: string[]) {
+    super(message)
+    this.name = 'NasMemberAccessDeniedError'
+    this.decisionId = decisionId
+    this.decisionReasons = decisionReasons
+  }
+}
+
 /**
  * 文件所有权登记（2026-09-17 新增）：上传者对自有文档默认全权（判定序 ③b）。
  * 仅登记文件精确路径（目录不登记，避免建目录者获得子树删权）；删除/重命名/移动随生命周期维护。
@@ -412,10 +425,11 @@ export class NasAuthzService extends Service {
         ...(ownedPaths.length > 0 ? { ownedPaths: ownedPaths } : {}),
       },
     )
-    const enriched = { ...decision, ...(user ? { userName: user.displayName } : {}), ...(nas?.name ? { nasName: nas.name } : {}) }
     // 统一决策表达（W3-T5 契约 §11）：引擎结论经 wrapPolicyDecision 包装取 decisionId，
     // 随既有判定留痕（nas.authz.decision → nas:authzDecisions）落账——不重写引擎，决策可回查
     const policyDecision = wrapPolicyDecision(decision.decision === 'allow', decision.reasons)
+    // decisionId（C2）随判定一并返回：成员文件访问面拒绝时回显给调用方，与留痕可对账
+    const enriched = { ...decision, decisionId: policyDecision.decisionId, ...(user ? { userName: user.displayName } : {}), ...(nas?.name ? { nasName: nas.name } : {}) }
     // 留痕与告警（fire-and-forget；deny 全量、高危 op 全量留痕）
     const highRisk = HIGH_RISK_OPS.has(op)
     if (decision.decision === 'deny' || highRisk) {
@@ -436,6 +450,28 @@ export class NasAuthzService extends Service {
     }
     this.pruneDecisionsIfNeeded()
     return enriched
+  }
+
+  /**
+   * 成员文件访问面（C2，2026-12-01）：平台侧强制执行数据权限引擎——不受 observeOnly 观察模式影响。
+   * 面向持 nas.fs.use 的普通成员：每次文件操作前按路径判定，任一路径 deny 即整体拒绝并留痕
+   * （审计带裁决编号与原因）。观察模式只约束「网关侧」是否拦截，平台侧成员面恒为硬约束。
+   *   - 调用方须为在册账号：机器身份不得走成员面（由调用方在进入前判定并拒绝）；
+   *   - 取数失败一律 deny（引擎自身 fail-closed）。
+   */
+  assertMemberFileAccess(input: { nasId: string; userId: string; paths: string[]; op: AuthzOp; caller?: string }): { decisionId: string; role?: AuthzRole; scope: string[] } {
+    const verdict = this.check({ ...input, caller: input.caller ?? 'member-surface' })
+    if (verdict.decision === 'allow') return { decisionId: verdict.decisionId, ...(verdict.role !== undefined ? { role: verdict.role } : {}), scope: verdict.scope }
+    // 强制留痕：成员面的拒绝不区分 observeOnly（nas.authz.denied 供告警与审计消费）
+    const userName = this.resolveUser(input.userId)?.displayName ?? input.userId
+    this.ctx.platformBus.emit('nas.authz.denied', {
+      userId: input.userId, userName, nasId: input.nasId, op: input.op, paths: input.paths,
+      reasons: verdict.reasons, caller: input.caller ?? 'member-surface', enforced: 'platform-member-surface',
+      decisionId: verdict.decisionId,
+    })
+    throw new NasMemberAccessDeniedError(
+      t('成员文件访问被拒绝：数据权限未放行 {op} {paths}（{reasons}）', { op: input.op, paths: input.paths.join('、'), reasons: verdict.reasons.join('；') || t('未命中授权范围') }),
+      verdict.decisionId, verdict.reasons)
   }
 
   /** scope 查询（hermes/控制台收敛 list/search 枚举范围；亦是网关降级快照的数据源）。 */

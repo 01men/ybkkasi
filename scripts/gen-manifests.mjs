@@ -34,9 +34,10 @@ const PLUGINS = [
   },
   {
     dir: 'resource-core', id: 'dsh-plugin-resource-core', label: '资源本体底座',
-    depends: ['dsh-plugin-platform-core'], permissions: [],
+    depends: ['dsh-plugin-platform-core'], permissions: ['asset.self'],
     services: [
       ['resourceCore', 'ctx.resourceCore', '属性 schema 引擎 + 生命周期状态机 + 依赖图（topology/impact）'],
+      ['assetScope', 'ctx.assetScope', '资产归属与授权底座（C1）：关系判定 / 授权记录 / 归属与负责人变更 / 成员视角盘点'],
     ],
     events: [['<type>.<lifecycle-event>', 'emit', '状态迁移事件（如 agent.offlined）']],
     api: [
@@ -44,7 +45,15 @@ const PLUGINS = [
       'POST /api/agents            # resourceCore.create(agent)',
       'PATCH /api/agents/:id       # resourceCore.update + 属性校验',
       'POST /api/agents/:id/transition  # 状态机迁移（guard/审批/留痕）',
+      'GET /api/assets/mine  # 成员视角：owner / org / grant / public / admin 五桶归因（asset.self）',
+      'GET /api/assets/scope/options  # 可授权的组织与成员候选（asset.self）',
+      'GET /api/assets/:type/:id/access  # 某资产对当前调用者的可用性与归因（asset.self；拒绝 403 回显 decisionId）',
+      'GET/PUT /api/assets/:type/:id/org  # 归属组织查询 / 变更（asset.self）',
+      'PUT /api/assets/:type/:id/owner  # 管理员指定负责人（asset.self）',
+      'GET/POST /api/assets/:type/:id/grants · DELETE /api/assets/:type/:id/grants/:grantId  # 单独授权（asset.self）',
+      'POST /api/assets/:type/:id/offline  # 负责人或管理员下线 / 弃用（asset.self）',
     ],
+    tools: ['my_assets', 'asset_detail', 'asset_grant', 'asset_revoke', 'asset_update', 'asset_offline'],
     ui: { routes: [], menus: [] },
   },
   {
@@ -132,7 +141,7 @@ const PLUGINS = [
   },
   {
     dir: 'mcp', id: 'dsh-plugin-mcp', label: 'MCP 部署服务',
-    depends: ['dsh-plugin-platform-core', 'dsh-plugin-iam', 'dsh-plugin-audit'], permissions: ['mcp.service.read', 'mcp.permgroup.read', 'mcp.service.write', 'mcp.service.deploy', 'mcp.service.offline', 'mcp.permgroup.write', 'mcp.invoke', 'mcp.risk.admin'],
+    depends: ['dsh-plugin-platform-core', 'dsh-plugin-iam', 'dsh-plugin-audit', 'dsh-plugin-resource-core'], permissions: ['mcp.service.read', 'mcp.permgroup.read', 'mcp.service.write', 'mcp.service.deploy', 'mcp.service.offline', 'mcp.permgroup.write', 'mcp.invoke', 'mcp.risk.admin'],
     permissionComments: { 'mcp.risk.admin': 'W 批次 W1（V11 根治）：MCP 工具风险登记审批（登记/两级审批/重审清单/退场）', 'mcp.permgroup.read': 'W3-T5（MCP 治理契约 §12/§15）：scope 模板读取点（scope-template，dry 语义）' },
     permissionCommentsManifest: { 'mcp.risk.admin': 'W 批次 W1（V11 根治）：MCP 工具可信风险登记审批面——登记/两级审批/重审清单/退场', 'mcp.permgroup.read': 'W3-T5（MCP 治理契约 §12/§15）：读取 MCP 权限组与 scope 模板' },
     services: [
@@ -243,7 +252,7 @@ const PLUGINS = [
       'PATCH /api/skills/:id（修订待审条目） · DELETE /api/skills/:id（下架移除） · PUT /api/skills/:id/package（版本包上传/替换）',
       'GET/PUT /api/skill-storage（包存储后端配置，写需 skill.storage.write）',
     ],
-    tools: ['skill_search', 'skill_submit', 'skill_approve', 'skill_publish', 'skill_install', 'skill_deprecate'],
+    tools: ['skill_search', 'skill_submit', 'skill_approve', 'skill_publish', 'skill_install', 'skill_deprecate', 'skill_mine', 'skill_update', 'skill_package_replace', 'skill_get', 'skill_package'],
     ui: { routes: ['#/skills'], menus: [{ group: 'AI 资源', items: ['Skill 市场'] }] },
   },
   {
@@ -263,7 +272,7 @@ const PLUGINS = [
       'POST /api/agents/:id/sso-client · PATCH /api/agents/:id/sso-client · POST /api/agents/:id/sso-client/rotate（SSO 客户端治理）',
       'POST /api/agents/:id/entry-ticket（平台授权直达入场票据） · POST /api/agents/:id/metrics-report（指标主动上报） · POST /api/agents/:id/onboarding-prompt（入职提示词重生成）',
     ],
-    tools: ['agent_list', 'agent_get', 'agent_offline', 'agent_metrics', 'agent_metrics_report', 'agent_bind_user'],
+    tools: ['agent_list', 'agent_get', 'agent_offline', 'agent_metrics', 'agent_metrics_report', 'agent_bind_user', 'agent_invoke'],
     ui: { routes: ['#/agents'], menus: [{ group: 'AI 资源', items: ['Agent 本体'] }] },
   },
   {
@@ -293,7 +302,7 @@ const PLUGINS = [
   {
     dir: 'nas', id: 'dsh-plugin-nas', label: 'NAS 文件存储',
     depends: ['dsh-plugin-platform-core', 'dsh-plugin-resource-core', 'dsh-plugin-iam', 'dsh-plugin-audit'],
-    permissions: ['nas.read', 'nas.write', 'nas.authz.read', 'nas.authz.write', 'nas.authz.check'],
+    permissions: ['nas.read', 'nas.write', 'nas.authz.read', 'nas.authz.write', 'nas.authz.check', 'nas.fs.use'],
     services: [['nasRegistry', 'ctx.nasRegistry', 'NAS 资产注册/生命周期/探活 + MCP 文件网关客户端（synology-filestation 形态）+ Skill 包存储配置；全部文件操作进 usage 计量（nas:* 资源，calls/bytes 口径）']],
     events: [
       ['nas.registered / nas.onlined / nas.offlined', 'emit', 'NAS 资产生命周期'],
@@ -335,6 +344,9 @@ const PLUGINS = [
       'GET /api/platform/info（console.read；插件树/工具目录/集合） · GET /api/overview（console.read；工作台聚合） · GET /api/usage/recent（console.read；全员工作台最近调用自见）',
       'GET /api/assets/inventory（资产台账） · POST /api/assets/healthcheck（健康巡检） · GET /api/assets/report（成本报表）',
       'GET /api/assets/benefit（成本穿透：内部成本参考 + 单位 DAU 成本，零价快照口径） · GET /api/assets/retire-reasons（下架分析：弃用/下线原因聚合）',
+      'GET /api/assets/mine（asset.self；成员视角：按 owner / org / grant / public / admin 五桶归因盘点本人可用资产） · GET /api/assets/scope/options（asset.self；可授权的组织与成员候选）',
+      'GET /api/assets/:type/:id/access（asset.self；某资产对当前调用者的可用性与归因，拒绝 403 回显 decisionId） · GET/PUT /api/assets/:type/:id/org（asset.self；归属组织查询 / 变更，负责人限本人部门或平台直属） · PUT /api/assets/:type/:id/owner（asset.self；管理员指定负责人）',
+      'GET/POST /api/assets/:type/:id/grants（asset.self；单独授权明细 / 新增授权给部门或成员） · DELETE /api/assets/:type/:id/grants/:grantId（asset.self；撤销授权） · POST /api/assets/:type/:id/offline（asset.self；负责人或管理员下线 / 弃用）',
       'GET /api/skills/usage-heatmap（技能热力图：skill × 日 使用矩阵）',
       'GET /api/fleet/ledger?type=&search=（usage.read；设计适配 5.2 六类资产统一台账：health/lifecycle/grayPercent/calls30d/tokens30d/cost30d/trend[14]/dau/autonomy——usage 事件真实聚合，无数据 0/空数组）',
       'GET /api/usage/report?days=28&dim=tokens|cost（usage.read；设计适配 5.5 用量与成本报表：日序列/部门分摊占比环比/Top 资产/单位 DAU 成本，全部 usage 事件真实聚合）',

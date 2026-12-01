@@ -23,6 +23,8 @@ import { NAS_TYPE_SPEC } from './schema.ts'
 import { NasAuthzService } from './authz.ts'
 import { NasShareLinkService } from './share-link.ts'
 import * as nasTools from './tools.ts'
+import * as nasScopeAdapter from './scope-adapter.ts'
+import { purgeAssetGrants } from '../../plugin-resource-core/src/asset-scope.ts'
 
 // ---------------------------------------------------------------------------
 // 数据模型
@@ -155,6 +157,8 @@ export class NasRegistryService extends Service {
     this.clients.delete(id)
     for (const record of this.health().find((item) => item.nasId === id)) this.health().remove(record.id)
     for (const record of this.toolCache().find((item) => item.nasId === id)) this.toolCache().remove(record.id)
+    // C1：联动清理该资产的单独授权记录
+    purgeAssetGrants(this.ctx, 'nas', id)
   }
 
   // -- 健康与工具发现 -------------------------------------------------------
@@ -634,4 +638,6 @@ export function apply(ctx: Context) {
   ctx.plugin(NasAuthzService)
   ctx.plugin(NasShareLinkService)
   ctx.plugin(nasTools)
+  // 资产归属与授权底座接入（C1）
+  ctx.plugin(nasScopeAdapter)
 }

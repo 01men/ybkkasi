@@ -17,7 +17,10 @@ import { t } from '../../platform-i18n/src/index.ts'
 import { AppRegistryService, type AppRegistryServiceSsoCaller } from '../../plugin-app/src/index.ts'
 import { OidcService } from '../../plugin-authn/src/oidc.ts'
 import { PermissionCatalog } from '../../plugin-iam/src/index.ts'
+import { nonbillableUsage } from '../../plugin-usage/src/index.ts'
 import * as agentTools from './tools.ts'
+import * as agentScopeAdapter from './scope-adapter.ts'
+import { purgeAssetGrants } from '../../plugin-resource-core/src/asset-scope.ts'
 import { AGENT_TYPE_SPEC } from './schema.ts'
 import { buildAgentOnboardingPrompt, type AgentOnboardingCredential } from './onboarding.ts'
 
@@ -74,6 +77,21 @@ export class AgentAccessDeniedError extends Error {
     this.decisionReasons = decisionReasons
   }
 }
+
+/** 点名调用的目标不可用（不存在 404 / 未上线 400）：由调用方映射为各自的传输语义。 */
+export class InvokeTargetError extends Error {
+  readonly code = 'AGENT_INVOKE_TARGET_UNAVAILABLE'
+  readonly status: 404 | 400
+  constructor(status: 404 | 400, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+/** 点名调用的应答：成功带 reply 与归因（relation / decisionId），失败带 reason（同样带归因）。 */
+export type NamedInvokeResult =
+  | { ok: true; reply: string; model: string; autonomy: string; runtime: string; inputTokens?: number; outputTokens?: number; relation: AgentRelation; decisionId: string; workforce?: { managed: true; employeeId: string; notice: string } }
+  | { ok: false; reason: string; autonomy: string; runtime: string; relation?: AgentRelation; decisionId?: string }
 
 // ---------------------------------------------------------------------------
 // 服务
@@ -284,7 +302,7 @@ export class AgentRegistryService extends Service {
    *   owner         负责人（人类）
    *   self_machine  Agent 本体的机器凭证
    *   bound_user    绑定用户（人类）
-   *   org_member    归属组织成员（向下共享：Agent 归属组织落在调用者部门的上级链上）
+   *   org_member    归属组织成员（向下共享：Agent 归属组织落在调用者部门的上级链上；根组织仅直接成员）
    *   authorized    被授权者：非 Agent 本体的机器凭证（外部运行时 / 接入客户端等）且持有 agent.a2a.invoke。
    *                 这类凭证没有默认 scopes——每一条都由管理员显式创建并逐项授权，持有该权限点
    *                 即管理员有意开通的调用通道；区别于 Agent 凭证注册时批量获得的默认 scope。
@@ -298,7 +316,7 @@ export class AgentRegistryService extends Service {
       if (agent.ownerId === actor.userId) return 'owner'
       if (this.bindings().findOne((item) => item.agentId === agent.id && item.userId === actor.userId)) return 'bound_user'
     }
-    if (agent.orgId && this.orgScopeOf(actor).includes(agent.orgId)) return 'org_member'
+    if (agent.orgId && this.ctx.resourceCore.actorSharesOrg(actor, agent.orgId)) return 'org_member'
     if (actor.kind === 'machine' && actor.refType !== 'agent' && actor.permissions.includes('agent.a2a.invoke')) return 'authorized'
     if (AgentRegistryService.isAgentAdmin(actor.permissions)) return 'admin'
     return undefined
@@ -315,10 +333,12 @@ export class AgentRegistryService extends Service {
    * rotate 与绑定都是接管级操作，不能因同部门而放开。不满足即抛 AgentAccessDeniedError 并留痕。
    */
   assertManageable(agentId: string, actor: AgentActor): void {
-    if (actor.permissions.includes('*')) return
+    // 管理员口径先行：关系判定取「最具体的来源」，同时是归属组织成员的管理员会得到 org_member，
+    // 若先取关系再判管理权，这类管理员会被误拒（资源管理员与挪到平台直属的 Agent 同在根组织时即触发）
+    if (AgentRegistryService.isAgentAdmin(actor.permissions)) return
     const agent = this.requireAgent(agentId)
     const relation = this.relationOf(agent, actor)
-    if (relation === 'owner' || relation === 'self_machine' || relation === 'admin') return
+    if (relation === 'owner' || relation === 'self_machine') return
     const decision = wrapPolicyDecision(false, [`relation=${relation ?? 'none'}`, 'manage=owner|self|admin'])
     this.ctx.platformBus.emit('audit.authz.denied', {
       actorId: actor.userId ?? actor.principalId,
@@ -371,24 +391,6 @@ export class AgentRegistryService extends Service {
     )
   }
 
-  /** 调用者可达的组织范围：自身组织（含兼任）∪ 祖先链。机器取凭证关联资源的归属组织。 */
-  private orgScopeOf(actor: AgentActor): string[] {
-    const orgIds = new Set<string>()
-    if (actor.kind === 'human' && actor.userId) {
-      const user = this.ctx.iam.users().get(actor.userId)
-      for (const orgId of [user?.orgId, user?.primaryOrgId]) if (orgId) orgIds.add(orgId)
-    } else if (actor.refType && actor.refId) {
-      const orgId = this.ctx.resourceCore.get(actor.refType, actor.refId)?.orgId
-      if (orgId) orgIds.add(orgId)
-    }
-    const scope = new Set<string>()
-    for (const orgId of orgIds) {
-      scope.add(orgId)
-      for (const ancestor of this.ctx.iam.orgAncestorIds(orgId)) scope.add(ancestor)
-    }
-    return [...scope]
-  }
-
   /**
    * 负责人显示名：优先登记时落库的 attrs.ownerName。Agent 属性表 schema 未声明该字段，
    * resourceCore.create 按 schema 白名单落库时会丢弃它——存量与新登记记录都读不到，
@@ -404,6 +406,87 @@ export class AgentRegistryService extends Service {
     const agent = this.ctx.resourceCore.get('agent', agentId)
     if (!agent) throw new Error(t('Agent 不存在：{id}', { id: agentId }))
     return agent
+  }
+
+  /**
+   * A2A v1 点名调用的单点实现（C7，2026-12-01）：REST `POST /api/agents/:id/a2a/invoke` 与工具面
+   * `agent_invoke` 共用——目标级关系裁决 → 模型网关单轮应答 → 计量 / 审计 / 事件。
+   * 问答语义（平台代答），不构成任务执行或交付验收。
+   *   - 目标不存在 / 未上线：抛 InvokeTargetError（调用方映射 404 / 400）；
+   *   - 调用方与目标无归属关系：抛 AgentAccessDeniedError（调用方映射 403，携带裁决编号与原因）；
+   *   - 目标未配置模型、模型调用失败：返回 ok:false + reason（既有口径，HTTP 层仍 200）。
+   * modelGateway / 受管员工探测由调用方以 deps 注入（本插件不反向依赖模型网关与 workforce）。
+   */
+  async invokeNamed(
+    agentRef: string,
+    input: { message: string; dataClass?: string; contextNote?: string },
+    actor: AgentActor,
+    deps: { modelGateway: { invoke(request: Record<string, unknown>): Promise<{ content: string; model: string; inputTokens?: number; outputTokens?: number }> }; callerOrgId?: string; describeManagedAgent?: (agentId: string) => Promise<{ employeeId: string } | null> },
+  ): Promise<NamedInvokeResult> {
+    const agent = this.ctx.resourceCore.get('agent', agentRef) ?? this.ctx.resourceCore.bySlug('agent', agentRef)
+    if (!agent) throw new InvokeTargetError(404, t('Agent 不存在：{id}', { id: agentRef }))
+    if (agent.status !== 'online') throw new InvokeTargetError(400, t('Agent 未上线（{status}），A2A 仅对 online 开放', { status: agent.status }))
+    const attrs = agent.attrs as Record<string, unknown>
+    const autonomy = String(attrs.autonomy ?? 'A0')
+    const runtime = String(attrs.runtime ?? 'dsh')
+    const model = String(attrs.model ?? '')
+    if (!model) return { ok: false, reason: t('Agent 未配置模型（model 属性为空）'), autonomy, runtime }
+    // A4：点名调用加目标级关系裁决——agent.a2a.invoke 在每个 Agent 凭证的默认 scopes 里，
+    // 此前任一 Agent 凭证都能点名任意 online Agent。
+    const decision = this.assertCallable(agent.id, actor)
+    const orgId = deps.callerOrgId ?? agent.orgId ?? ''
+    const subject = actor.refType === 'agent' && actor.refId ? `agent:${actor.refId}` : (actor.userId ? `user:${actor.userId}` : `a2a:${actor.principalId}`)
+    const dataClass = input.dataClass === 'public' || input.dataClass === 'internal' || input.dataClass === 'secret' ? input.dataClass : undefined
+    const systemPrompt = String(attrs.systemPrompt ?? `你是企业数字同事「${agent.name}」。${String(attrs.description ?? '')}`)
+    // V16/D08 分型探测：目标 agent 命中受管员工 → 响应 additive 透出 workforce 标注（问答 ≠ 任务执行）
+    const managed = deps.describeManagedAgent ? await deps.describeManagedAgent(agent.id) : null
+    const workforce = managed ? { managed: true, employeeId: managed.employeeId, notice: t('问答结果，不构成任务执行或交付验收') } : undefined
+    const auditBase = {
+      type: 'invoke' as const, actorType: actor.kind === 'human' ? 'human' as const : 'machine' as const, actorId: subject, actorName: actor.name,
+      action: 'agent.a2a.invoke', resourceType: 'agent', resourceId: agent.id, resourceName: agent.name,
+    }
+    try {
+      const result = await deps.modelGateway.invoke({
+        model,
+        orgId,
+        subject,
+        ...(dataClass ? { dataClass } : {}),
+        messages: [
+          { role: 'system', content: input.contextNote ? `${systemPrompt}\n\n${input.contextNote}` : systemPrompt },
+          { role: 'user', content: input.message },
+        ],
+      })
+      try {
+        // V16 计量口径：A2A 属「协作/问答」面（nonbillable calls 快照），不计任务完成、不进
+        // agentRegistry 任务/执行口径（metrics-report 的 sessions 与执行中枢验收是另一条链）。
+        this.ctx.usage.record(nonbillableUsage({
+          org: orgId, subject, principal: orgId ? `org:${orgId}` : 'platform', resource: `agent:${agent.id}`,
+          idempotency_key: `a2a:${agent.id}:${actor.principalId}:${newId('a2a')}`,
+        }))
+      } catch { /* 计量面缺席不阻塞 A2A */ }
+      this.ctx.audit.record({
+        ...auditBase, result: 'ok',
+        detail: `runtime=${runtime} autonomy=${autonomy} model=${result.model} relation=${decision.relation} decisionId=${decision.decisionId}${workforce ? t('；workforce=受管员工({employeeId})，{notice}', { employeeId: workforce.employeeId, notice: workforce.notice }) : ''}`,
+      })
+      this.ctx.platformBus.emit(PlatformEvents.AgentA2aInvoked, {
+        agentId: agent.id, slug: agent.slug, from: subject, model: result.model, autonomy, runtime,
+        ...(workforce ? { workforce } : {}),
+      })
+      return {
+        ok: true, reply: result.content, model: result.model, autonomy, runtime,
+        inputTokens: result.inputTokens, outputTokens: result.outputTokens,
+        relation: decision.relation, decisionId: decision.decisionId,
+        // V16/D08 additive 分型字段：命中受管数字员工才出现（legacy 路径无此键，消费方向后兼容）
+        ...(workforce ? { workforce } : {}),
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error)
+      this.ctx.audit.record({
+        ...auditBase, result: 'error',
+        detail: t('失败：{reason}', { reason }) + ` relation=${decision.relation} decisionId=${decision.decisionId}`,
+      })
+      return { ok: false, reason, autonomy, runtime, relation: decision.relation, decisionId: decision.decisionId }
+    }
   }
 
   /**
@@ -665,6 +748,8 @@ export class AgentRegistryService extends Service {
     }
     const principal = this.machinePrincipal(agentId)
     if (principal && principal.status === 'active') this.ctx.authn.disablePrincipal(principal.id, 'Agent 删除联动')
+    // C1：联动清理该资产的单独授权记录
+    purgeAssetGrants(this.ctx, 'agent', agentId)
   }
 
   // -- 冻结（R10：执行中枢预算联动）---------------------------------------
@@ -917,6 +1002,8 @@ export const inject = ['opsStorage', 'platformBus', 'resourceCore', 'authn', 'oi
 export function apply(ctx: Context) {
   const registry = new AgentRegistryService(ctx)
   ctx.plugin(agentTools)
+  // 资产归属与授权底座接入（C1）
+  ctx.plugin(agentScopeAdapter)
   // REL-05 守卫：onboarding-prompt 的 rotate=true 会立即作废旧机器凭证 secret 并一次性明文返回新
   // secret——与同插件 obo-token（QA A-07）同口径收敛：仅 owner / 绑定用户 / 平台管理员（'*'）可轮换；
   // 另允许该 Agent 自身机器凭证自助轮换（与 ssoManage「机器绑定本 Agent 可自助」同哲学，既有接入

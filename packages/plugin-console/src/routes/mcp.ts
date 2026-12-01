@@ -69,10 +69,13 @@ export function registerMcpRoutes(ctx: Context, deps: McpRouteDeps): void {
     if (rejectPlainSensitiveHeaders(exchange, input.headers)) return
     // orgId 缺省回落根组织（与 /api/mcp/import 同口径）：外部推送方（机器凭证）无需 iam.org.read 即可注册
     const orgId = input.orgId ?? ctx.iam.orgs().findOne((org) => org.parentId === null)?.id
+    const registrar = caller(exchange)
     const service = ctx.mcpRegistry.createService({
       ...input,
       ...(orgId ? { orgId } : {}),
-      owner: caller(exchange).name,
+      owner: registrar.name,
+      // C1：负责人 = 登记人（资产归属底座的归属锚点）
+      ownerId: registrar.userId ?? registrar.principalId,
       ...(input.tools ? { tools: input.tools.map((tool) => ({
         name: tool.name,
         description: tool.description,
@@ -93,10 +96,12 @@ export function registerMcpRoutes(ctx: Context, deps: McpRouteDeps): void {
     const input = body<{ config: string | object; autoDeploy?: boolean }>(exchange)
     const rootOrg = ctx.iam.orgs().findOne((org) => org.parentId === null)
     if (!rootOrg) throw new Error(t('组织数据未初始化，无法导入'))
+    const importer = caller(exchange)
     const result = await ctx.mcpRegistry.importServices({
       config: input.config,
       orgId: rootOrg.id,
-      owner: caller(exchange).name,
+      owner: importer.name,
+      ownerId: importer.userId ?? importer.principalId,
       ...(input.autoDeploy !== undefined ? { autoDeploy: input.autoDeploy } : {}),
     })
     for (const item of result.results) {

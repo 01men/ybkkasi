@@ -66,14 +66,24 @@ export function apply(ctx: Context) {
 
   t.register(defineTool({
     name: 'mcp_service_list',
-    description: '列出 MCP 服务（含健康状态、版本、灰度比例）。',
+    description: '列出 MCP 服务（含健康状态、版本、灰度比例）。管理员（服务管理 / 下线权限）看全量；其余调用者只看到自己可调用的服务——被权限组授权，或是服务负责人 / 归属组织成员 / 被单独授权（归属通道，只读）。',
     permission: 'mcp.service.read',
     parameters: {
       status: { type: 'string', enum: ['draft', 'verifying', 'online', 'gray', 'unhealthy', 'offline'], description: '状态过滤' },
     },
     output: { type: 'object', additionalProperties: true },
-    async execute(args) {
-      const services = ctx.mcpRegistry.services().find((item) => (args.status ? item.status === args.status : true))
+    async execute(args, exec) {
+      const principal = exec.principal
+      const all = ctx.mcpRegistry.services().find((item) => (args.status ? item.status === args.status : true))
+      // 清单收口（C1）：管理员全量；其余只回「权限组命中 ∪ 归属通道可达」的服务（与 authorize 同源）。
+      // 无身份上下文（缺 exec.principal）按不可达处理（fail-closed），不回全量清单。
+      const isAdmin = Boolean(principal && ['*', 'mcp.service.write', 'mcp.service.offline'].some((point) => principal.permissions.includes(point)))
+      let services = isAdmin ? all : []
+      if (!isAdmin && principal) {
+        const machine = principal.refType === 'agent' || principal.refType === 'app'
+        const caller = { type: (machine ? principal.refType : 'user') as 'user' | 'agent' | 'app', id: machine ? String(principal.refId ?? '') : String(principal.userId ?? principal.principalId), name: principal.name }
+        services = all.filter((item) => ctx.mcpRegistry.reachableBy(caller, item))
+      }
       return {
         total: services.length,
         services: services.map((item) => ({
@@ -225,6 +235,8 @@ export function apply(ctx: Context) {
         ...(args.mode ? { mode: args.mode } : {}),
         orgId,
         owner: registrar.name,
+        // C1：负责人 = 登记人（资产归属底座的归属锚点；owner 仅是显示名）
+        ownerId: registrar.id,
         ...(tools ? { tools } : {}),
       })
       auditChange(exec.principal, registrar, 'mcp.service.create', 'mcp_service', service.id, service.name, 'mcp_service_register 工具登记（draft）')

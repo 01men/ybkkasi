@@ -245,6 +245,37 @@ const COPY = {
     message: '该令牌绑定了专用受众（MCP 服务/插件），不能用于控制台通用接口。请使用登录会话令牌，或经对应服务的专用端点调用。',
     action: { label: '返回登录', href: '#/login' },
   },
+  // 资产归属与授权底座 + NAS 成员文件访问面（优化清单 C1 / C2，2026-12-01）新增原因码
+  ASSET_SCOPE_DENIED: {
+    tone: 'warn',
+    title: '需要资产负责人或管理员权限',
+    message: '该操作（授权、变更归属、指定负责人、下线等）只允许资产负责人或该类资产的管理员执行。如需办理，请联系资产负责人或平台管理员。',
+    action: { label: '查看我的资产', href: '#/skills' },
+  },
+  ASSET_SCOPE_UNAVAILABLE: {
+    tone: 'danger',
+    title: '资产归属底座未装配',
+    message: '资产归属与授权底座未在当前实例装配，成员自助面不可用。请联系管理员检查插件装配（资源本体底座插件）。',
+    action: null,
+  },
+  ASSET_ACCESS_DENIED: {
+    tone: 'warn',
+    title: '对该资产不可用',
+    message: '当前账号与该资产没有归属关系（非负责人、归属组织成员或被授权人）。该资产按不存在处理；如需使用，请联系资产负责人授权，或联系管理员。',
+    action: { label: '查看我的资产', href: '#/skills' },
+  },
+  NAS_FS_DENIED: {
+    tone: 'warn',
+    title: '成员文件访问未获准许',
+    message: '成员文件访问需要在册账号、对该 NAS 的可达关系，以及 nas.fs.use 权限点；机器身份不能使用成员访问面。具体原因见服务端提示。',
+    action: { label: '查看 NAS 存储', href: '#/nas' },
+  },
+  NAS_MEMBER_ACCESS_DENIED: {
+    tone: 'warn',
+    title: '数据权限未放行',
+    message: '你对该路径没有相应的数据权限（读写 / 删除）。可向上传者或部门负责人申请授权，或在数据权限页申请例外。',
+    action: { label: '查看数据权限', href: '#/nas-authz' },
+  },
   ENTRY_TICKET_INVALID: {
     tone: 'danger',
     title: '入场票据无效或已过期',

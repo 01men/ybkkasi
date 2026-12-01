@@ -24,6 +24,8 @@ import { OidcService } from '../../plugin-authn/src/oidc.ts'
 import type { McpServiceRecord } from '../../plugin-mcp/src/index.ts'
 import { sensitiveHeaderKeys } from '../../plugin-mcp/src/secret-broker.ts'
 import * as appTools from './tools.ts'
+import * as appScopeAdapter from './scope-adapter.ts'
+import { purgeAssetGrants } from '../../plugin-resource-core/src/asset-scope.ts'
 import { APP_TYPE_SPEC } from './schema.ts'
 import { buildAppOnboardingPrompt, type AppOnboardingCredential } from './onboarding.ts'
 import { AppCredentialService } from './credentials.ts'
@@ -442,6 +444,8 @@ export class AppRegistryService extends Service {
 
   /** 删除后的关联清理：编排依赖边清除、SSO 客户端与机器凭证禁用；客户端记录与用量/审计数据保留。 */
   purge(appId: string): void {
+    // C1：联动清理该资产的单独授权记录
+    purgeAssetGrants(this.ctx, 'app', appId)
     for (const record of this.ctx.resourceCore.dependencies().find((item) => item.fromType === 'app' && item.fromId === appId)) {
       this.ctx.resourceCore.dependencies().remove(record.id)
     }
@@ -858,6 +862,8 @@ export function apply(ctx: Context) {
   // 取值独立权限点 app.credential.fetch + 逐次审计；purge 经 registry 删除联动清库
   new AppCredentialService(ctx)
   ctx.plugin(appTools)
+  // 资产归属与授权底座接入（C1）
+  ctx.plugin(appScopeAdapter)
   // 平台侧自动折算（指标口径补全）：SSO 身份到访 → 应用 DAU，经事件总线解耦（不直连 authn/console）。
   // entry-ticket 兑换（console 发射）与 OIDC 发码（authn OidcService 发射）都代表用户已带平台身份进入应用。
   ctx.platformBus.on(PlatformEvents.EntryTicketRedeemed, (payload) => {

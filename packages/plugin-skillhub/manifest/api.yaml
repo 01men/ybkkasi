@@ -15,6 +15,11 @@ tools:
   - skill_publish
   - skill_install
   - skill_deprecate
+  - skill_mine
+  - skill_update
+  - skill_package_replace
+  - skill_get
+  - skill_package
 services:
   - key: skillHub
     access: ctx.skillHub

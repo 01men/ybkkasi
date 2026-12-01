@@ -72,7 +72,7 @@ export class PortalFeedService extends Service {
    * 有效令牌都能下载 orgs / groups 项的完整包）。
    * 审计口径（谁在下载）：actor=解析出的平台用户，detail 带令牌通道与来源 IP。
    */
-  skillPackage(skillId: string, downloader: { id: string; name: string; via: string; ip?: string }): { buffer: Buffer; filename: string } | undefined {
+  skillPackage(skillId: string, downloader: { id: string; name: string; via: string; ip?: string; subjectType?: 'user' | 'agent' | 'app' }): { buffer: Buffer; filename: string } | undefined {
     try {
       const skill = this.ctx.skillHub.skills().get(skillId)
       if (!skill || skill.status !== 'published' || (skill.visibility ?? 'all') !== 'all') return undefined
@@ -81,7 +81,7 @@ export class PortalFeedService extends Service {
       if (!published) return undefined
       const pkg = this.ctx.skillHub.packageOf(skillId, version)
       try {
-        this.ctx.skillHub.download(skillId, version, { id: downloader.id, name: downloader.name })
+        this.ctx.skillHub.download(skillId, version, { id: downloader.id, name: downloader.name }, { subjectType: downloader.subjectType ?? 'user' })
       } catch {
         // 下载计量失败不阻断取包
       }
@@ -107,7 +107,7 @@ export class PortalFeedService extends Service {
    * （门户 OIDC 登录换取；userinfo 校验含 token_use/有效客户端/jti 吊销/用户实时状态）。
    * 缺失或解析失败返回 undefined（路由层回 401，不泄露技能存在性）。
    */
-  resolveDownloader(authorization: unknown, origin?: { headers: import('node:http').IncomingHttpHeaders }): { id: string; name: string; via: string } | undefined {
+  resolveDownloader(authorization: unknown, origin?: { headers: import('node:http').IncomingHttpHeaders }): { id: string; name: string; via: string; subjectType?: 'user' | 'agent' | 'app' } | undefined {
     const raw = typeof authorization === 'string' ? authorization.trim() : ''
     if (!/^bearer\s+/i.test(raw)) return undefined
     const token = raw.replace(/^bearer\s+/i, '').trim()
@@ -118,10 +118,14 @@ export class PortalFeedService extends Service {
       const userId = principal.refType === 'user' ? principal.refId ?? '' : ''
       if (userId) {
         const user = this.ctx.iam.users().get(userId)
-        if (user && user.status === 'active') return { id: user.id, name: user.displayName, via: 'session' }
+        if (user && user.status === 'active') return { id: user.id, name: user.displayName, via: 'session', subjectType: 'user' }
       }
-      // 机器主体（如门户后端凭证的服务端到服务端拉取）：以主体身份计量，不冒充个人
-      return { id: principal.id, name: principal.name, via: 'machine' }
+      // 机器主体（如门户后端凭证的服务端到服务端拉取）：以主体身份计量，不冒充个人；
+      // 计量归因按凭证关联资源（agent: / app:，C3）
+      return {
+        id: principal.id, name: principal.name, via: 'machine',
+        subjectType: principal.refType === 'agent' || principal.refType === 'app' ? principal.refType : 'user',
+      }
     } catch {
       // 非 dst1 形态令牌，继续按 OIDC 解析
     }

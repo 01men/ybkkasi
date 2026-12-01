@@ -15,6 +15,7 @@ import { defineTool } from '../../platform-core/src/index.ts'
 import { t as translate } from '../../platform-i18n/src/index.ts'
 import { WORK_DENY_CODE_LABELS, gateManagedWork, type WorkCallerRef, type WorkforcePolicyRegistry } from '../../platform-core/src/workforce-port.ts'
 import { WORKFORCE_ARTIFACTS_ROOT } from './index.ts'
+import { admitNasFsCall } from './member-access.ts'
 
 export const name = 'nas-tools'
 export const inject = ['tools', 'nasRegistry', 'workforcePolicy']
@@ -77,10 +78,14 @@ export function apply(ctx: Context) {
     },
   }))
 
+  // -- 文件类工具（C2，2026-12-01）：权限点支持「管理点 或 nas.fs.use」逗号任一。
+  // 仅持 nas.fs.use 的调用者走成员面：在册人类账号 + 资产可达 + 逐路径数据权限引擎（平台侧强制）；
+  // 持 nas.read / nas.write 者沿用管理员面既有口径。准入判定与 REST 同口径（admitNasFsCall）。
+
   t.register(defineTool({
     name: 'nas_fs_list',
-    description: '列出 NAS 共享目录或指定路径下的文件（fs_list / fs_list_shares）。path 省略时列出全部共享。',
-    permission: 'nas.read',
+    description: '列出 NAS 共享目录或指定路径下的文件（fs_list / fs_list_shares）。path 省略时列出全部共享。普通成员（nas.fs.use）只能看到自己有数据权限的 NAS 与路径。',
+    permission: 'nas.read,nas.fs.use',
     parameters: {
       nasId: { type: 'string', required: true, description: 'NAS 资产 ID' },
       path: { type: 'string', description: '绝对路径 /<共享名>/子路径；省略列出共享' },
@@ -89,6 +94,7 @@ export function apply(ctx: Context) {
     async execute(args, exec) {
       const nasId = String(args.nasId)
       const path = args.path === undefined || args.path === '' ? undefined : String(args.path)
+      admitNasFsCall(ctx, exec.principal, nasId, path ? [path] : [], 'read', 'tool:nas_fs_list')
       await gateNasWork(ctx, exec, nasId, 'read')
       return path === undefined
         ? await ctx.nasRegistry.listShares(nasId, actorOf(args, exec, ctx))
@@ -98,8 +104,8 @@ export function apply(ctx: Context) {
 
   t.register(defineTool({
     name: 'nas_fs_search',
-    description: '在 NAS 指定路径下按关键字/通配符检索文件（fs_search）。',
-    permission: 'nas.read',
+    description: '在 NAS 指定路径下按关键字/通配符检索文件（fs_search）。普通成员（nas.fs.use）须对该路径有数据权限。',
+    permission: 'nas.read,nas.fs.use',
     parameters: {
       nasId: { type: 'string', required: true, description: 'NAS 资产 ID' },
       pattern: { type: 'string', required: true, description: '检索关键字或通配符' },
@@ -108,15 +114,17 @@ export function apply(ctx: Context) {
     output: { type: 'object', additionalProperties: true },
     async execute(args, exec) {
       const nasId = String(args.nasId)
+      const start = args.path ? String(args.path) : '/'
+      admitNasFsCall(ctx, exec.principal, nasId, [start], 'read', 'tool:nas_fs_search')
       await gateNasWork(ctx, exec, nasId, 'read')
-      return await ctx.nasRegistry.search(nasId, String(args.pattern), args.path ? String(args.path) : '/', actorOf(args, exec, ctx))
+      return await ctx.nasRegistry.search(nasId, String(args.pattern), start, actorOf(args, exec, ctx))
     },
   }))
 
   t.register(defineTool({
     name: 'nas_fs_mkdir',
-    description: '在 NAS 上创建目录（fs_create_folder），写操作审计留痕。',
-    permission: 'nas.write',
+    description: '在 NAS 上创建目录（fs_create_folder），写操作审计留痕。普通成员（nas.fs.use）须对该路径有写权限。',
+    permission: 'nas.write,nas.fs.use',
     parameters: {
       nasId: { type: 'string', required: true, description: 'NAS 资产 ID' },
       path: { type: 'string', required: true, description: '目标目录绝对路径' },
@@ -124,6 +132,7 @@ export function apply(ctx: Context) {
     output: { type: 'object', additionalProperties: true },
     async execute(args, exec) {
       const nasId = String(args.nasId)
+      admitNasFsCall(ctx, exec.principal, nasId, [String(args.path)], 'write', 'tool:nas_fs_mkdir')
       await gateNasWork(ctx, exec, nasId, 'write')
       return await ctx.nasRegistry.mkdir(nasId, String(args.path), actorOf(args, exec, ctx))
     },
@@ -131,8 +140,8 @@ export function apply(ctx: Context) {
 
   t.register(defineTool({
     name: 'nas_fs_delete',
-    description: '删除 NAS 上的文件或目录（fs_delete，可批量），写操作审计留痕。',
-    permission: 'nas.write',
+    description: '删除 NAS 上的文件或目录（fs_delete，可批量），写操作审计留痕。普通成员（nas.fs.use）须对每个目标路径有删除权限。',
+    permission: 'nas.write,nas.fs.use',
     parameters: {
       nasId: { type: 'string', required: true, description: 'NAS 资产 ID' },
       paths: { type: 'array', items: { type: 'string' }, required: true, description: '目标绝对路径数组' },
@@ -141,6 +150,7 @@ export function apply(ctx: Context) {
     async execute(args, exec) {
       const nasId = String(args.nasId)
       const paths = Array.isArray(args.paths) ? args.paths.map(String) : [String(args.paths)]
+      admitNasFsCall(ctx, exec.principal, nasId, paths, 'delete', 'tool:nas_fs_delete')
       await gateNasWork(ctx, exec, nasId, 'write')
       return await ctx.nasRegistry.delete(nasId, paths, actorOf(args, exec, ctx))
     },
@@ -148,20 +158,35 @@ export function apply(ctx: Context) {
 
   t.register(defineTool({
     name: 'nas_fs_upload',
-    description: '上传文件到 NAS（平台侧本地路径 → staging → 网关 fs_upload）。受管数字员工仅允许从 workforce 受控 artifact 区取文件，其余本地路径拒绝。',
-    permission: 'nas.write',
+    description: '上传文件到 NAS。管理员面：localFile（平台侧本地路径 → staging → 网关 fs_upload），受管数字员工仅允许从 workforce 受控 artifact 区取文件。成员面（仅持 nas.fs.use）：只接受 contentBase64（文件内容），不接受平台本地路径；上传成功后登记调用者为文件所有者。destPath 为目标文件完整路径。',
+    permission: 'nas.write,nas.fs.use',
     parameters: {
       nasId: { type: 'string', required: true, description: 'NAS 资产 ID' },
-      localFile: { type: 'string', required: true, description: '平台侧可访问的本地文件绝对路径' },
-      destPath: { type: 'string', required: true, description: 'NAS 目标绝对路径 /<共享名>/…/文件名' },
+      destPath: { type: 'string', required: true, description: 'NAS 目标文件完整路径 /<共享名>/…/文件名' },
+      localFile: { type: 'string', description: '平台侧可访问的本地文件绝对路径（管理员面）' },
+      contentBase64: { type: 'string', description: '文件内容（base64，成员面必填；与 localFile 二选一）' },
     },
     output: { type: 'object', additionalProperties: true },
     async execute(args, exec) {
       const nasId = String(args.nasId)
+      const destPath = String(args.destPath)
+      const surface = admitNasFsCall(ctx, exec.principal, nasId, [destPath], 'write', 'tool:nas_fs_upload')
       // D12/V15：受管数字员工（可信 caller 反查命中）过写类 gate 后，localFile 仍禁止任意平台路径
       // ——仅允许 workforce 受控 staging（WORKFORCE_ARTIFACTS_ROOT 前缀），引导走受控上传接口；
       // 真人管理员/legacy 路径保持现状（gate 未命中即不收紧）。
       const gate = await gateNasWork(ctx, exec, nasId, 'write')
+      const actor = actorOf(args, exec, ctx)
+      // 成员面：只收 base64，不接受平台本地路径（本地路径等于读取平台任意文件）
+      if (surface === 'member') {
+        if (args.localFile !== undefined && args.localFile !== '') throw new Error(translate('成员文件访问面不接受平台本地路径：请改用 contentBase64 传入文件内容'))
+        if (typeof args.contentBase64 !== 'string' || args.contentBase64 === '') throw new Error(translate('contentBase64 必填（成员面上传只接受文件内容）'))
+        const buffer = Buffer.from(args.contentBase64, 'base64')
+        const uploaded = await ctx.nasRegistry.uploadFile(nasId, { buffer, destPath, actor })
+        // 上传者即文件所有者（数据权限引擎 ③b：所有者对自有文件默认全权）
+        recordMemberOwnership(ctx, nasId, destPath, exec.principal?.userId)
+        return uploaded
+      }
+      if (args.localFile === undefined || args.localFile === '') throw new Error(translate('localFile 必填（管理员面上传需要平台侧本地文件路径）'))
       const localFile = String(args.localFile)
       if (gate === 'managed') {
         const candidate = resolve(localFile)
@@ -172,13 +197,18 @@ export function apply(ctx: Context) {
           )
         }
       }
-      return await ctx.nasRegistry.uploadFile(nasId, {
-        localFile,
-        destPath: String(args.destPath),
-        actor: actorOf(args, exec, ctx),
-      })
+      return await ctx.nasRegistry.uploadFile(nasId, { localFile, destPath, actor })
     },
   }))
+}
+
+/** 成员面上传后登记文件所有权（底座为可选依赖：缺席不阻断上传主流程）。 */
+function recordMemberOwnership(ctx: Context, nasId: string, path: string, userId: string | undefined): void {
+  if (!userId) return
+  try {
+    const authz = (ctx as { reflect?: { get(name: string, strict?: boolean): unknown } }).reflect?.get('nasAuthz', false) as { recordOwnership(input: { nasId: string; path: string; userId: string; source?: string }): unknown } | undefined
+    authz?.recordOwnership({ nasId, path, userId, source: 'member-upload' })
+  } catch { /* 所有权登记失败不阻断上传 */ }
 }
 
 /**

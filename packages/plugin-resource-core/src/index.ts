@@ -13,6 +13,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import { Service } from '@deepseek-ai/cordis'
 import { newId, slugify, type Collection, type RecordBase } from '../../platform-core/src/index.ts'
 import { t } from '../../platform-i18n/src/index.ts'
+import { AssetScopeService } from './asset-scope.ts'
+import * as assetScopeTools from './scope-tools.ts'
 
 // ---------------------------------------------------------------------------
 // 属性表 schema DSL
@@ -197,6 +199,67 @@ export class ResourceCoreService extends Service {
 
   typesSpecs(): ResourceTypeSpec[] {
     return [...this.types.values()]
+  }
+
+  /**
+   * 主体自身的组织（不含上级链）：人类取账号主归属 + 兼任组织，机器取凭证关联资源的归属组织。
+   * 每次调用按最新数据反查（用户组织变更即时生效，不依赖签发令牌时的快照）。
+   * iam 为可选依赖（资源核心先于 iam 装配），运行期软读；缺席时范围只含机器主体的资源归属。
+   */
+  actorOwnOrgIds(actor: { kind: string; userId?: string; refType?: string; refId?: string }): string[] {
+    let iam: { users(): { get(id: string): { orgId?: string; primaryOrgId?: string } | undefined } } | undefined
+    try {
+      iam = (this.ctx as { reflect?: { get(name: string, strict?: boolean): unknown } }).reflect?.get('iam', false) as typeof iam
+    } catch {
+      iam = undefined
+    }
+    const own = new Set<string>()
+    if (actor.kind === 'human' && actor.userId) {
+      const user = iam?.users().get(actor.userId)
+      for (const orgId of [user?.orgId, user?.primaryOrgId]) if (orgId) own.add(orgId)
+    } else if (actor.refType && actor.refId && this.types.has(actor.refType)) {
+      const orgId = this.collection(actor.refType).get(actor.refId)?.orgId
+      if (orgId) own.add(orgId)
+    }
+    return [...own]
+  }
+
+  /**
+   * 主体的组织可达范围（C1 单点，2026-12-01，向下共享口径）：自身组织 ∪ 各自的上级链（iam.orgAncestorIds）。
+   * 资产归属组织落在此范围内即对该主体可用——上级部门指定的资产对下级部门成员可用，下级部门指定的
+   * 资产对上级不可见。判定入口统一走 actorSharesOrg（根组织另有口径）。
+   */
+  actorOrgScope(actor: { kind: string; userId?: string; refType?: string; refId?: string }): string[] {
+    let iam: { orgAncestorIds?(orgId: string): string[] } | undefined
+    try {
+      iam = (this.ctx as { reflect?: { get(name: string, strict?: boolean): unknown } }).reflect?.get('iam', false) as typeof iam
+    } catch {
+      iam = undefined
+    }
+    const scope = new Set<string>(this.actorOwnOrgIds(actor))
+    for (const orgId of [...scope]) {
+      for (const ancestor of iam?.orgAncestorIds?.(orgId) ?? []) scope.add(ancestor)
+    }
+    return [...scope]
+  }
+
+  /**
+   * 「向下共享」判定：归属组织 orgId 是否对主体可用（资产归属底座、Agent 调用关系等各域共用一个口径）。
+   *   - 非根组织：落在主体的组织可达范围内（自身 + 兼任 + 各自上级链）即可用；
+   *   - 根组织（平台直属）：只对其直接成员可用。根在任何成员的上级链上，若也按祖先链判定就等于
+   *     全员可见——「平台直属」不自动全员放开，要对全员开放须显式声明（全员可见）或显式授权。
+   * 组织不存在按不可用处理。
+   */
+  actorSharesOrg(actor: { kind: string; userId?: string; refType?: string; refId?: string }, orgId: string | undefined): boolean {
+    if (!orgId) return false
+    let rootDirectOnly = true
+    try {
+      const iam = (this.ctx as { reflect?: { get(name: string, strict?: boolean): unknown } }).reflect?.get('iam', false) as { orgs(): { get(id: string): { parentId?: string | null } | undefined } } | undefined
+      rootDirectOnly = !iam?.orgs().get(orgId)?.parentId
+    } catch {
+      rootDirectOnly = true
+    }
+    return (rootDirectOnly ? this.actorOwnOrgIds(actor) : this.actorOrgScope(actor)).includes(orgId)
   }
 
   collection(type: string): Collection<ResourceEntity> {
@@ -755,4 +818,7 @@ export const inject = ['opsStorage', 'platformBus']
 
 export function apply(ctx: Context) {
   ctx.plugin(ResourceCoreService)
+  // 资产归属与授权底座（C1）：与资源核心同插件装配，各业务域以适配器接入
+  ctx.plugin(AssetScopeService)
+  ctx.plugin(assetScopeTools)
 }

@@ -220,4 +220,51 @@ export function apply(ctx: Context) {
       return ctx.agentRegistry.archive(String(args.agentId), registrar.name)
     },
   }))
+
+  // C7（2026-12-01）：机器身份此前只能走 REST 才能点名调用其它员工。薄封装复用服务层的单点实现
+  // （与 REST /api/agents/:id/a2a/invoke 同一份：目标级关系裁决 → 模型网关单轮应答 → 计量 / 审计 / 事件）。
+  t.register(defineTool({
+    name: 'agent_invoke',
+    description: '点名调用一位已上线的数字员工做单轮问答（平台以其登记的模型代答，不构成任务执行）。调用方须与目标有归属关系：负责人 / 绑定用户 / 归属组织成员（含下级部门）/ 管理员，无关关系的调用被拒并留痕。响应带 relation 与 decisionId（裁决编号）。',
+    permission: 'agent.a2a.invoke',
+    parameters: {
+      agentId: { type: 'string', required: true, description: '目标 Agent 的 ID 或 slug' },
+      message: { type: 'string', required: true, description: '要问的内容' },
+      dataClass: { type: 'string', enum: ['public', 'internal', 'secret'], description: '本次内容的密级（缺省 internal）' },
+      contextNote: { type: 'string', description: '附加上下文说明（拼接在系统提示之后）' },
+    },
+    output: { type: 'object', additionalProperties: true },
+    async execute(args, exec) {
+      const actor = principalOf(exec.principal)
+      // 模型网关与受管员工探测为可选依赖（本插件不反向依赖模型网关 / workforce）：软读，缺席即拒绝
+      const soft = (key: string): unknown => {
+        try {
+          return (ctx as { reflect?: { get(name: string, strict?: boolean): unknown } }).reflect?.get(key, false)
+        } catch {
+          return undefined
+        }
+      }
+      const modelGateway = soft('modelGateway') as { invoke(request: Record<string, unknown>): Promise<{ content: string; model: string; inputTokens?: number; outputTokens?: number }> } | undefined
+      if (!modelGateway) throw new Error(translate('模型网关未装配，无法点名调用'))
+      const workforce = soft('workforcePolicy') as { port?: () => { describeManagedAgent(agentId: string): Promise<{ employeeId: string } | null> } | null } | undefined
+      const callerOrgId = actor.kind === 'human' && actor.userId ? ctx.iam.users().get(actor.userId)?.orgId : undefined
+      const result = await ctx.agentRegistry.invokeNamed(String(args.agentId), {
+        message: String(args.message),
+        ...(args.dataClass !== undefined ? { dataClass: String(args.dataClass) } : {}),
+        ...(args.contextNote !== undefined ? { contextNote: String(args.contextNote) } : {}),
+      }, actor, {
+        modelGateway,
+        ...(callerOrgId ? { callerOrgId } : {}),
+        ...(workforce ? { describeManagedAgent: async (agentId: string) => {
+          try {
+            const port = workforce.port?.() ?? null
+            return port ? await port.describeManagedAgent(agentId) : null
+          } catch {
+            return null
+          }
+        } } : {}),
+      })
+      return result
+    },
+  }))
 }

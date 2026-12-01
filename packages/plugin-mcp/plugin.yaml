@@ -2,7 +2,7 @@
 id: dsh-plugin-mcp
 version: 1.5.0
 label: MCP 部署服务
-depends: ['dsh-plugin-platform-core', 'dsh-plugin-iam', 'dsh-plugin-audit']
+depends: ['dsh-plugin-platform-core', 'dsh-plugin-iam', 'dsh-plugin-audit', 'dsh-plugin-resource-core']
 provides:
   services:
     - mcpRegistry

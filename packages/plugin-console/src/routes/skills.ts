@@ -40,6 +40,12 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
     return skill
   }
 
+  /** 取用计量的主体类型（C3）：机器主体按凭证关联资源归因（agent: / app:），不恒记成个人。 */
+  const fetchSubjectOf = (info: ReturnType<typeof caller>): 'user' | 'agent' | 'app' => {
+    if (info.kind !== 'machine') return 'user'
+    return info.refType === 'agent' || info.refType === 'app' ? info.refType : 'user'
+  }
+
   /** 非管理面/作者视角剔除版本内嵌包体（packageBase64 可达数十 MB 且为受控分发物，P1-02）。 */
   const stripPackages = (skill: SkillRecord): SkillRecord => ({
     ...skill,
@@ -200,9 +206,10 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
     return result
   })
 
-  /** 重新手动上传当前已发布版本的 skill.zip 资源包（原地替换，版本号不变）。 */
+  /** 重新手动上传当前已发布版本的 skill.zip 资源包（原地替换，版本号不变）。
+   *  可随包提交 content（新的 SKILL.md 全文）：提交则先按上架同一套规则静态扫描，阻断级拒绝、原包不动（C3）。 */
   guarded('PUT', '/api/skills/:id/package', 'skill.submit', async (exchange) => {
-    const { packageBase64 } = body<{ packageBase64?: string }>(exchange)
+    const { packageBase64, content } = body<{ packageBase64?: string; content?: string }>(exchange)
     if (!packageBase64) throw new Error(t('packageBase64 必填'))
     const info = caller(exchange)
     const skill = ctx.skillHub.detail(exchange.params['id']!)
@@ -211,9 +218,9 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
       exchange.fail(403, 'FORBIDDEN', t('仅 Skill 作者或平台管理员可更新该 Skill 资源包'))
       return
     }
-    const result = await ctx.skillHub.replacePackage(skill.id, packageBase64, { id: info.userId ?? info.principalId, name: info.name }, { asAdmin })
+    const result = await ctx.skillHub.replacePackage(skill.id, packageBase64, { id: info.userId ?? info.principalId, name: info.name }, { asAdmin, ...(content !== undefined ? { content } : {}) })
     const pkg = result.versions.find((item) => item.version === result.currentVersion)?.package
-    changeLog(exchange, 'skill.package.replace', 'skill', skill.id, skill.name, t('v{version} 资源包重传（{storage}{size}）', { version: result.currentVersion, storage: pkg?.storage === 'nas' ? 'NAS' : t('平台本地'), size: pkg?.sizeBytes !== undefined ? t(' · {bytes}B', { bytes: pkg.sizeBytes }) : '' }))
+    changeLog(exchange, 'skill.package.replace', 'skill', skill.id, skill.name, t('v{version} 资源包重传（{storage}{size}）', { version: result.currentVersion, storage: pkg?.storage === 'nas' ? 'NAS' : t('平台本地'), size: pkg?.sizeBytes !== undefined ? t(' · {bytes}B', { bytes: pkg.sizeBytes }) : '' }) + (content !== undefined ? t('；已随包重扫') : ''))
     return { skill: result, package: pkg }
   })
 
@@ -275,7 +282,7 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
     const info = caller(exchange)
     // P1-02：包下载按同一可见性裁决（普通成员只能拿可见 Skill 的包，跨组织/受限项拒绝）
     const skill = requireVisible(ctx.skillHub.detail(exchange.params['id']!), exchange)
-    const result = ctx.skillHub.download(skill.id, version ?? skill.currentVersion, { id: info.userId ?? info.principalId, name: info.name })
+    const result = ctx.skillHub.download(skill.id, version ?? skill.currentVersion, { id: info.userId ?? info.principalId, name: info.name }, { subjectType: fetchSubjectOf(info) })
     // 使用留痕（2026-11-02）：下载即使用事实，逐次落审计（成员经 actorId 关联）
     changeLog(exchange, 'skill.download', 'skill', skill.id, skill.name, `v${version ?? skill.currentVersion} · by=${info.name}`)
     return result
@@ -290,7 +297,7 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
     const pkg = ctx.skillHub.packageOf(skill.id, pkgVersion)
     // 使用留痕（2026-11-02）：skill.zip 包获取此前零留痕——补下载流水登记（与 download 同口径，
     // 供热力/授权判定消费）+ 审计（成员经 actorId 关联）
-    ctx.skillHub.recordPackageFetch(skill.id, pkgVersion, { id: info.userId ?? info.principalId, name: info.name })
+    ctx.skillHub.recordPackageFetch(skill.id, pkgVersion, { id: info.userId ?? info.principalId, name: info.name }, { subjectType: fetchSubjectOf(info) })
     changeLog(exchange, 'skill.package.fetch', 'skill', skill.id, skill.name, `v${pkgVersion} · by=${info.name} · ${pkg.buffer.length}B`)
     // 中文 slug 文件名：ASCII 回退 + RFC 5987 UTF-8 形式（非 Latin1 字符直接进头会损坏响应）
     exchange.res.writeHead(200, {

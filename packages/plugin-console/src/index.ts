@@ -40,6 +40,7 @@ import { registerAuditRoutes } from './routes/audit.ts'
 import { registerOpsRoutes } from './routes/ops.ts'
 import { registerUsageRoutes } from './routes/usage.ts'
 import { registerFleetRoutes } from './routes/fleet.ts'
+import { registerAssetScopeRoutes } from './routes/asset-scope.ts'
 import { registerBridgeRoutes } from './routes/bridge.ts'
 
 export const name = 'console'
@@ -406,6 +407,8 @@ export function apply(ctx: Context) {
 
   // -- Fleet 六类资产统一台账（设计适配规格 5.2，2026-10-14） --------------------
   registerFleetRoutes(ctx, { http, guarded, body, changeLog, caller })
+  // -- 资产归属与授权底座（C1）：成员视角的资产自助面 ----------------------------------
+  registerAssetScopeRoutes(ctx, { http, guarded, body, changeLog, caller })
   registerBridgeRoutes(ctx, { http, guarded, body, changeLog, caller })
 
   // -- MCP 服务级数据面（W2-T3 契约 §7/§8）：POST /mcp/services/:slug（+/mcp/s/:id 别名），

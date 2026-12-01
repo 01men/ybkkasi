@@ -5144,7 +5144,12 @@ try {
   const devNasRead = await api('GET', '/api/nas', { token: dev })
   check('developer 只读放行（nas.read）', devNasRead.ok)
   const devNasWrite = await api('POST', `/api/nas/${nasId}/fs/mkdir`, { token: dev, body: { path: '/skillhub/deny' } })
-  check('developer 写操作被拒（缺 nas.write，403）', devNasWrite.status === 403)
+  // C2（2026-12-01）起 developer 持 nas.fs.use：写操作不再因「缺 nas.write」在权限层被拒，而是进入成员面——
+  // 先按归属底座判定该 NAS 对调用者是否可达（不可达 403 NAS_FS_DENIED），可达再按数据权限逐路径判定
+  // （拒绝 403 NAS_MEMBER_ACCESS_DENIED，带裁决编号）；即便放行也不是管理员面（仍受成员面约束）
+  check('developer 写操作不走管理员面（缺 nas.write 时进入成员面：放行，或 403 NAS_FS_DENIED / NAS_MEMBER_ACCESS_DENIED）',
+    devNasWrite.ok || (devNasWrite.status === 403 && ['NAS_FS_DENIED', 'NAS_MEMBER_ACCESS_DENIED'].includes(devNasWrite.error?.code)),
+    JSON.stringify({ status: devNasWrite.status, code: devNasWrite.error?.code }).slice(0, 160))
 
   // 二次编辑（PATCH）：属性合并更新；未携带的接入属性保持原值
   const nasPatch = await api('PATCH', `/api/nas/${nasId}`, { token: admin, body: { attrs: { description: '自测：二次编辑后的描述', vendor: 'Synology DS925+' } } })
@@ -5765,12 +5770,23 @@ try {
   })
   const mcpCallResult = jsonBody(mcpCall).result
   check('tools/call 执行成功（content blocks）', mcpCall.status === 200 && mcpCallResult?.isError === false && Array.isArray(mcpCallResult?.content), JSON.stringify(jsonBody(mcpCall)).slice(0, 200))
+  // 工具级权限点拦截：C2（2026-12-01）起 nas_fs_* 的权限点为「管理点 或 nas.fs.use」，developer 持 nas.fs.use
+  // 可进入成员面（该 NAS 对其不可达 → 成员面拒绝，不再是以「缺 nas.write」为由的权限层拒绝）；
+  // 权限点本身的拦截改用 developer 完全不持有的 audit.read 验证
   const mcpDeny = await rawReq('POST', '/mcp', {
     headers: { 'content-type': 'application/json', authorization: `Bearer ${dev}` },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'nas_fs_mkdir', arguments: { nasId, path: '/skillhub/x' } } }),
+    body: JSON.stringify({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'audit_logs', arguments: { limit: 5 } } }),
   })
   const mcpDenyResult = jsonBody(mcpDeny).result
-  check('工具级权限点拦截（dev 缺 nas.write → isError）', mcpDeny.status === 200 && mcpDenyResult?.isError === true && JSON.stringify(mcpDenyResult).includes('nas.write'))
+  check('工具级权限点拦截（dev 缺 audit.read → isError）', mcpDeny.status === 200 && mcpDenyResult?.isError === true && JSON.stringify(mcpDenyResult).includes('audit.read'))
+  const mcpMemberDeny = await rawReq('POST', '/mcp', {
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${dev}` },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'nas_fs_mkdir', arguments: { nasId, path: '/skillhub/x' } } }),
+  })
+  const mcpMemberDenyResult = jsonBody(mcpMemberDeny).result
+  check('C2：developer 调 nas_fs_mkdir 进入成员面（不再因缺 nas.write 拒绝；该 NAS 对其不可达 → 成员面拒绝 isError）',
+    mcpMemberDeny.status === 200 && mcpMemberDenyResult?.isError === true && !JSON.stringify(mcpMemberDenyResult).includes('nas.write'),
+    JSON.stringify(mcpMemberDenyResult).slice(0, 240))
   const mcpUnknown = await rawReq('POST', '/mcp', {
     headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` },
     body: JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'resources/list', params: {} }),
@@ -9524,36 +9540,49 @@ try {
       JSON.stringify(dpInit.payload).slice(0, 240))
     const dpSession = dpInit.headers['mcp-session-id']
 
-    // —— tools/list：无权限组 → 空集（未授权工具不泄露）——
-    const dpList0 = await dpCall(dpTok, 'tools/list', {}, dpSession)
-    check('数据面 tools/list：无权限组时空集（工具清单零泄露）',
+    // —— tools/list：无权限组且无归属关系 → 空集（未授权工具不泄露）——
+    // C1（2026-12-01）起服务负责人 / 归属组织成员 / 被单独授权者经归属通道可达（隐式策略，排在显式权限组之后）：
+    // 「零泄露」换用与该服务无任何归属关系的主体——算法部开发者名下 Agent 的自身凭证（服务归属根组织，
+    // 根组织仅直接成员经归属通道可达；登记人是 admin，不是它）
+    const dpOtherAgentRes = await api('POST', '/api/agents', { token: dev, body: { name: '数据面无关自测机器人', attrs: { description: '与 gov-dataplane 无归属关系的调用方', model: 'deepseek-chat', riskLevel: 'low' } } })
+    const dpOtherAgent = dpOtherAgentRes.data?.agent
+    const dpOtherCc = await api('POST', '/api/auth/client-credentials', { body: { clientId: dpOtherAgentRes.data?.credential?.clientId, clientSecret: dpOtherAgentRes.data?.credential?.clientSecret } })
+    check('数据面：无关调用方夹具就绪（算法部开发者名下 Agent 的机器凭证）', dpOtherCc.ok && Boolean(dpOtherCc.data?.token), JSON.stringify({ create: dpOtherAgentRes.error, cc: dpOtherCc.error }).slice(0, 200))
+    const dpOtherInit = await dpCall(dpOtherCc.data?.token, 'initialize', { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'selftest', version: '0' } })
+    const dpOtherSession = dpOtherInit.headers['mcp-session-id']
+    const dpList0 = await dpCall(dpOtherCc.data?.token, 'tools/list', {}, dpOtherSession)
+    check('数据面 tools/list：无权限组且无归属关系时空集（工具清单零泄露）',
       dpList0.status === 200 && Array.isArray(dpList0.payload.result?.tools) && dpList0.payload.result.tools.length === 0,
       JSON.stringify(dpList0.payload).slice(0, 240))
+    // 归属通道（C1）：登记人即服务负责人，不设权限组即可见全部工具；委托令牌（sub=被代理用户）同口径
+    const dpOwnerList = await dpCall(dpTok, 'tools/list', {}, dpSession)
+    const dpOwnerNames = (dpOwnerList.payload.result?.tools ?? []).map((tool) => tool.name).sort().join(',')
+    check('数据面 tools/list：服务负责人经归属通道可见全部工具（C1，无需权限组；委托令牌按被代理用户判定）',
+      dpOwnerList.status === 200 && dpOwnerNames === 'tb_create_task,tb_query_task', dpOwnerNames || JSON.stringify(dpOwnerList.payload).slice(0, 240))
 
-    // —— 授权后列表与裁决一致：委托令牌 sub=用户（代理语义，权限主体是被代理用户），agent 自身凭证主体是 agent；
-    //    平台 '*' 权限不旁路 MCP 权限组（与 /api/mcp/invoke 既有口径一致）——双主体各建一组，策略同为单工具只读
+    // —— 授权后列表与裁决一致：无关 Agent 主体建一组，策略为单工具只读——
+    //    平台 '*' 权限不旁路 MCP 权限组（与 /api/mcp/invoke 既有口径一致）：管理员身份本身不构成归属通道的放行来源
     await api('POST', '/api/mcp/perm-groups', { token: admin, body: {
       name: '数据面自测·用户主体单工具只读', policies: { [dpSvcId]: { allowedTools: ['tb_query_task'], constraints: { readOnly: true } } },
       subjects: [{ type: 'user', id: adminLogin.data.user.id, name: 'admin' }],
     } })
     await api('POST', '/api/mcp/perm-groups', { token: admin, body: {
       name: '数据面自测·Agent 主体单工具只读', policies: { [dpSvcId]: { allowedTools: ['tb_query_task'], constraints: { readOnly: true } } },
-      subjects: [{ type: 'agent', id: dpAgent.id, name: '数据面自测机器人' }],
+      subjects: [{ type: 'agent', id: dpAgent.id, name: '数据面自测机器人' }, { type: 'agent', id: dpOtherAgent.id, name: '数据面无关自测机器人' }],
     } })
-    const dpList1 = await dpCall(dpTok, 'tools/list', {}, dpSession)
+    const dpList1 = await dpCall(dpOtherCc.data?.token, 'tools/list', {}, dpOtherSession)
     const dpNames = (dpList1.payload.result?.tools ?? []).map((tool) => tool.name).sort().join(',')
     check('数据面 tools/list：授权后仅返回可调用工具（whoami 不出现）', dpNames === 'tb_query_task', dpNames || JSON.stringify(dpList1.payload).slice(0, 240))
     const dpOk = await dpCall(dpTok, 'tools/call', { name: 'tb_query_task', arguments: { id: 't-1' } }, dpSession)
     check('数据面 tools/call：委托令牌真实调用经网关全链路（content 包装 + 回显）',
       dpOk.status === 200 && dpOk.payload.result?.isError === false && String(dpOk.payload.result?.content?.[0]?.text ?? '').includes('sse-echo:tb_query_task'),
       JSON.stringify(dpOk.payload).slice(0, 300))
-    const dpDeny = await dpCall(dpTok, 'tools/call', { name: 'whoami', arguments: {} }, dpSession)
+    const dpDeny = await dpCall(dpOtherCc.data?.token, 'tools/call', { name: 'whoami', arguments: {} }, dpOtherSession)
     check('数据面 tools/call：列表外工具拒绝（-32003 TOOL_NOT_VISIBLE_OR_DENIED，不泄露存在性）',
       dpDeny.status === 200 && dpDeny.payload.error?.code === -32003 && dpDeny.payload.error?.data?.code === 'TOOL_NOT_VISIBLE_OR_DENIED',
       JSON.stringify(dpDeny.payload).slice(0, 240))
-    // Agent 自身机器凭证（主体=agent）走 agent 权限组：验证 agent 主体匹配路径
-    const dpCc = await api('POST', '/api/auth/client-credentials', { body: { clientId: dpAgentRes.data.credential.clientId, clientSecret: dpAgentRes.data.credential.clientSecret } })
-    const dpAgentCall = await dpCall(dpCc.data.token, 'tools/call', { name: 'tb_query_task', arguments: { id: 't-2' } })
+    // Agent 自身机器凭证（主体=agent）走 agent 权限组：验证 agent 主体匹配路径（无关 Agent 无归属通道，放行只能来自权限组）
+    const dpAgentCall = await dpCall(dpOtherCc.data?.token, 'tools/call', { name: 'tb_query_task', arguments: { id: 't-2' } }, dpOtherSession)
     check('数据面 tools/call：Agent 自身凭证（主体=agent）经 agent 权限组放行',
       dpAgentCall.status === 200 && dpAgentCall.payload.result?.isError === false, JSON.stringify(dpAgentCall.payload).slice(0, 240))
 
@@ -9564,10 +9593,12 @@ try {
       dpBad.status === 403 && dpBad.payload.error?.data?.code === 'AUDIENCE_MISMATCH', JSON.stringify(dpBad.payload).slice(0, 200))
     const dpAnon = await dpCall('', 'ping')
     check('数据面：无 Bearer 401（-32001）', dpAnon.status === 401 && dpAnon.payload.error?.code === -32001, JSON.stringify(dpAnon.payload).slice(0, 160))
-    const dpAdminList = await dpCall(admin, 'tools/list', {}, dpSession)
+    // 平台令牌（无 aud，* 权限）换用非负责人的超管（第二审批人，隶属下级组织）：无权限组即空集——* 不旁路 MCP 权限组，
+    // 管理员身份也不是归属通道的放行来源（C1 口径）
+    const dpAdminList = await dpCall(approver, 'tools/list', {}, dpSession)
     const dpAdminNames = (dpAdminList.payload.result?.tools ?? []).map((tool) => tool.name).sort().join(',')
     check('数据面：平台令牌（无 aud，* 权限）同样只见权限组裁决集（* 不旁路 MCP 权限组）',
-      dpAdminList.status === 200 && dpAdminNames === 'tb_query_task', dpAdminNames || JSON.stringify(dpAdminList.payload).slice(0, 200))
+      dpAdminList.status === 200 && dpAdminNames === '', dpAdminNames || JSON.stringify(dpAdminList.payload).slice(0, 200))
 
     // —— 能力绑定：绑定回写归属 / 重复归属 409 / 解绑还原 ——
     const dpDraft = await api('POST', '/api/mcp/services', { token: admin, body: { name: '能力门禁草稿服务', description: 'W2 能力绑定自测', endpoint: 'http://127.0.0.1:9/none', transport: 'http', mode: 'external' } })
@@ -10152,6 +10183,334 @@ try {
     check('B11：使用报告——未获取的资产 fail-closed（NO_GRANT）；应用取包后可提报，归因字段为 resourceType=app（不冒充 Agent）',
       bReportDenied.status === 403 && bReportDenied.error?.code === 'NO_GRANT' && bPkg.status === 200 && bReport.ok && bReport.data?.report?.resourceType === 'app' && bReport.data?.report?.resourceId === bAppId && bReport.data?.report?.agentId === undefined,
       clip({ denied: bReportDenied.error, pkg: bPkg.status, report: bReport.data?.report ?? bReport.error }, 360))
+  }
+
+  // ================================================================ 优化清单 C 类回归（2026-12-01）
+  // C1 资产归属与授权底座 / C2 NAS 成员访问面 / C3 Skill 员工自助工具面 / C7 agent_invoke。
+  // 同样必须放在 T-24 段之前（主实例在那里被停止）。
+  section('优化清单 C 类回归（C1 归属与授权底座 / C2 NAS 成员访问面 / C3 Skill 自助工具面 / C7 agent_invoke）')
+  {
+    const clip = (value, n = 240) => (JSON.stringify(value) ?? '').slice(0, n)
+    const toolRun = async (token, name, args) => {
+      const res = await api('POST', '/api/tools/execute', { token, body: { name, args } })
+      return { status: res.status, error: res.error, isError: res.data?.isError, value: res.data?.value, text: JSON.stringify(res.data?.error ?? res.data?.content ?? '') }
+    }
+    // Agent 机器凭证默认 scopes 不含 console.login（走不了 REST 工具桥）：经 /mcp tools/call 调用工具面
+    const mcpToolRun = async (token, name, args) => {
+      const raw = await rawReq('POST', '/mcp', {
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 92, method: 'tools/call', params: { name, arguments: args } }),
+      })
+      const payload = jsonBody(raw)
+      const result = payload.result
+      let value
+      try { value = JSON.parse(result?.content?.[0]?.text ?? '') } catch { value = undefined }
+      return { status: raw.status, isError: result?.isError === true, value, text: result?.content?.[0]?.text ?? JSON.stringify(payload.error ?? '') }
+    }
+
+    // -- C1 底座：进程内最小装配直测五级关系判定（不占端口） --------------------------
+    const scopeCtx = new Context()
+    await scopeCtx.plugin(platformCore, { dataDir: join(DATA_DIR, 'c-asset-scope'), startHttp: false })
+    await scopeCtx.plugin(iam)
+    await scopeCtx.plugin(resourceCore)
+    const sOrg = (name, parentId) => scopeCtx.iam.createOrg(parentId ? { name, parentId } : { name }, iam.SYSTEM_ACTOR)
+    const sRoot = sOrg('C类单测根')
+    const sA = sOrg('C类单测研发部', sRoot.id)
+    const sA1 = sOrg('C类单测平台组', sA.id)
+    const sB = sOrg('C类单测财务部', sRoot.id)
+    const sB1 = sOrg('C类单测出纳组', sB.id)
+    const sUser = (username, orgId, extra = {}) => {
+      const { user } = scopeCtx.iam.createUser({ username, displayName: username, orgId, password: 'Scope@2026', roleIds: [] }, iam.SYSTEM_ACTOR)
+      scopeCtx.iam.users().update(user.id, { status: 'active', ...extra })
+      return scopeCtx.iam.users().get(user.id)
+    }
+    const uOwner = sUser('c_scope_owner', sA.id)
+    const uPeer = sUser('c_scope_peer', sA.id)                          // 同部门同事（非负责人）
+    const uChild = sUser('c_scope_child', sA1.id)                       // 下级部门成员
+    const uOther = sUser('c_scope_other', sB.id)                        // 无关部门成员
+    const uOtherChild = sUser('c_scope_other_child', sB1.id)            // 无关部门的下级成员（部门授权含下级）
+    const uRootMember = sUser('c_scope_root', sRoot.id)                 // 平台直属成员
+    const uDual = sUser('c_scope_dual', sB.id, { primaryOrgId: sA.id }) // 兼任：主归属 A、兼任 B
+    const uAdmin = sUser('c_scope_admin', sRoot.id)
+    scopeCtx.iam.ensureBuiltinRoles() // 内建角色由控制台种子 / 面板装配时补种，最小装配须显式触发
+    scopeCtx.iam.assignRoles(uAdmin.id, [scopeCtx.iam.roles().all().find((role) => role.code === 'super_admin').id], iam.SYSTEM_ACTOR)
+    const uAdminActor = { kind: 'human', principalId: uAdmin.id, userId: uAdmin.id, refType: 'user', refId: uAdmin.id, name: uAdmin.displayName, permissions: ['*'] }
+    const actorOf = (user, permissions = ['asset.self']) => ({ kind: 'human', principalId: user.id, userId: user.id, refType: 'user', refId: user.id, name: user.displayName, permissions })
+    const sorted = (values) => [...values].sort()
+    check('C1 底座：主体组织可达范围 = 主归属 + 兼任 + 各自上级链（向下共享的判定基础）',
+      JSON.stringify(sorted(scopeCtx.resourceCore.actorOrgScope(actorOf(uChild)))) === JSON.stringify(sorted([sA1.id, sA.id, sRoot.id]))
+      && JSON.stringify(sorted(scopeCtx.resourceCore.actorOrgScope(actorOf(uDual)))) === JSON.stringify(sorted([sB.id, sA.id, sRoot.id])))
+    const scopeAssets = new Map()
+    const put = (id, ownerId, orgId, extra = {}) => {
+      const asset = { id, type: 'skill', name: id, status: 'published', ...(ownerId ? { ownerId } : {}), ...(orgId ? { orgId } : {}), ...extra }
+      scopeAssets.set(id, asset)
+      return asset
+    }
+    put('skl_owner', uOwner.id, sA.id)
+    put('skl_child_dept', uPeer.id, sA1.id)        // 归属下级部门
+    put('skl_public', uPeer.id, sB.id, { public: true })
+    put('skl_noowner', undefined, sA.id)           // 存量无负责人
+    put('skl_platform', uPeer.id, sRoot.id)        // 归属平台直属（根组织）
+    scopeCtx.assetScope.registerAdapter({
+      type: 'skill', adminPoints: ['skill.publish'],
+      describe: (id) => scopeAssets.get(id),
+      list: () => [...scopeAssets.values()],
+      setOrg: (id, orgId) => { scopeAssets.set(id, { ...scopeAssets.get(id), orgId }); return scopeAssets.get(id) },
+    })
+    const access = (id, actor) => scopeCtx.assetScope.access('skill', id, actor)
+    check('C1 底座：五级关系取最具体的来源——负责人 > 全员可见 > 归属组织 > 单独授权 > 管理员；无负责人的存量资产不按部门放开',
+      access('skl_owner', actorOf(uOwner)).relation === 'owner'
+      && access('skl_public', actorOf(uOther)).relation === 'public'
+      && access('skl_owner', actorOf(uPeer)).relation === 'org'
+      && access('skl_noowner', actorOf(uPeer)).relation === undefined
+      && access('skl_noowner', uAdminActor).relation === 'admin'
+      && access('skl_owner', uAdminActor).relation === 'admin',
+      clip({ noownerAdmin: access('skl_noowner', uAdminActor), ownerAdmin: access('skl_owner', uAdminActor) }))
+    check('C1 底座：向下共享——上级部门指定的资产对下级成员可用，下级部门指定的资产对上级不可见；兼任按主归属 + 兼任两侧生效',
+      access('skl_owner', actorOf(uChild)).relation === 'org'
+      && access('skl_child_dept', actorOf(uOwner)).relation === undefined
+      && access('skl_child_dept', actorOf(uChild)).relation === 'org'
+      && access('skl_owner', actorOf(uDual)).relation === 'org'
+      && access('skl_owner', actorOf(uOther)).relation === undefined,
+      clip({ childToOwner: access('skl_owner', actorOf(uChild)), ownerToChild: access('skl_child_dept', actorOf(uOwner)), dual: access('skl_owner', actorOf(uDual)), other: access('skl_owner', actorOf(uOther)) }))
+    check('C1 底座：平台直属（根组织）不自动全员放开——仅根组织直接成员经归属通道可用，下级部门成员不可见',
+      access('skl_platform', actorOf(uRootMember)).relation === 'org'
+      && access('skl_platform', actorOf(uChild)).relation === undefined
+      && access('skl_platform', actorOf(uOwner)).relation === undefined,
+      clip({ rootMember: access('skl_platform', actorOf(uRootMember)), child: access('skl_platform', actorOf(uChild)), owner: access('skl_platform', actorOf(uOwner)) }))
+    check('C1 底座：管理员恒放行但排在最后——同部门的管理员归因仍是 org 而非 admin；不取各域凭证默认持有的写点',
+      access('skl_owner', actorOf(uPeer, ['skill.publish'])).relation === 'org'
+      && access('skl_child_dept', actorOf(uOwner, ['skill.publish'])).relation === 'admin'
+      && access('skl_child_dept', actorOf(uOwner, ['skill.submit'])).relation === undefined,
+      clip({ sameDeptAdmin: access('skl_owner', actorOf(uPeer, ['skill.publish'])), otherDeptAdmin: access('skl_child_dept', actorOf(uOwner, ['skill.publish'])), writer: access('skl_child_dept', actorOf(uOwner, ['skill.submit'])) }))
+    const grantToUser = scopeCtx.assetScope.grant('skill', 'skl_owner', { type: 'user', id: uOther.id }, actorOf(uOwner), '测试授权')
+    check('C1 底座：单独授权给成员后 relation=grant；重复授权幂等（引擎级唯一约束）',
+      access('skl_owner', actorOf(uOther)).relation === 'grant' && grantToUser.deduped === false
+      && scopeCtx.assetScope.grant('skill', 'skl_owner', { type: 'user', id: uOther.id }, actorOf(uOwner)).deduped === true
+      && scopeCtx.assetScope.grantsFor('skill', 'skl_owner').length === 1)
+    scopeCtx.assetScope.grant('skill', 'skl_owner', { type: 'org', id: sB.id }, actorOf(uOwner))
+    let granted = false
+    try { scopeCtx.assetScope.grant('skill', 'skl_owner', { type: 'user', id: uOther.id }, actorOf(uPeer)); granted = true } catch { granted = false }
+    let badSubject = false
+    try { scopeCtx.assetScope.grant('skill', 'skl_owner', { type: 'user', id: 'usr_missing' }, actorOf(uOwner)); badSubject = true } catch { badSubject = false }
+    check('C1 底座：非负责人不能授权；授权对象不在册被拒；部门授权含下级',
+      granted === false && badSubject === false && access('skl_owner', actorOf(uOtherChild, [])).relation === 'grant',
+      clip({ granted, badSubject, otherChild: access('skl_owner', actorOf(uOtherChild, [])) }))
+    const revokeRecord = scopeCtx.assetScope.grantsFor('skill', 'skl_owner').find((record) => record.subjectType === 'user')
+    scopeCtx.assetScope.revoke(revokeRecord.id, actorOf(uOwner))
+    const afterUserRevoke = access('skl_owner', actorOf(uOther)).relation
+    scopeCtx.assetScope.revoke(scopeCtx.assetScope.grantsFor('skill', 'skl_owner').find((record) => record.subjectType === 'org').id, actorOf(uOwner))
+    check('C1 底座：撤销授权逐条生效——撤销成员授权后仍经部门授权可达，部门授权也撤销后不再可达',
+      afterUserRevoke === 'grant' && access('skl_owner', actorOf(uOther)).relation === undefined && scopeCtx.assetScope.grantsFor('skill', 'skl_owner').length === 0,
+      clip({ afterUserRevoke, afterOrgRevoke: access('skl_owner', actorOf(uOther)) }))
+    let setOrgDenied = false
+    try { scopeCtx.assetScope.setOrg('skill', 'skl_owner', sB.id, actorOf(uOwner)); setOrgDenied = true } catch { setOrgDenied = false }
+    scopeCtx.assetScope.setOrg('skill', 'skl_owner', sRoot.id, actorOf(uOwner))
+    let assignDenied = false
+    try { scopeCtx.assetScope.assignOwner('skill', 'skl_noowner', uOwner.id, actorOf(uOwner)); assignDenied = true } catch { assignDenied = false }
+    check('C1 底座：负责人只能把归属改到本人部门或平台直属；指定负责人仅管理员可执行',
+      setOrgDenied === false && scopeAssets.get('skl_owner').orgId === sRoot.id && assignDenied === false,
+      clip({ setOrgDenied, org: scopeAssets.get('skl_owner').orgId, assignDenied }))
+    const mine = scopeCtx.assetScope.mine(actorOf(uOwner))
+    check('C1 底座：成员视角五桶归因（owner / org / grant 列全，public / admin 默认只计数、details=true 列全）',
+      mine.owner.some((asset) => asset.id === 'skl_owner') && mine.public.count === 1 && mine.public.items.length === 0
+      && scopeCtx.assetScope.mine(actorOf(uOwner), { details: true }).public.items.length === 1,
+      clip({ owner: mine.owner.map((a) => a.id), public: mine.public, org: mine.org.map((a) => a.id) }))
+
+    // -- 夹具（真实实例）：组织树 + 六个专用账号 ------------------------------------
+    const cRoles = (await api('GET', '/api/iam/roles', { token: admin })).data.roles ?? []
+    const cRole = (code) => cRoles.find((r) => r.code === code)
+    const mkOrg = async (name, parentId) => (await api('POST', '/api/iam/orgs', { token: admin, body: { name, ...(parentId ? { parentId } : {}) } })).data
+    const cRootOrg = await mkOrg('C类回归集团')
+    const cDeptA = await mkOrg('C类回归研发部', cRootOrg.id)
+    const cDeptA1 = await mkOrg('C类回归平台组', cDeptA.id)
+    const cDeptB = await mkOrg('C类回归财务部', cRootOrg.id)
+    const cAccount = async (username, displayName, orgId, roleCode) => {
+      await api('POST', '/api/iam/users', { token: admin, body: { username, displayName, orgId, password: 'Csec@2026', roleIds: [cRole(roleCode).id] } })
+      const login = await api('POST', '/api/auth/login', { body: { username, password: 'Csec@2026' } })
+      return { token: login.data?.token, id: login.data?.user?.id, permissions: login.data?.user?.permissions ?? [] }
+    }
+    const cOwner = await cAccount('csecowner', 'C类负责人', cDeptA.id, 'developer')
+    const cChild = await cAccount('csecchild', 'C类下级成员', cDeptA1.id, 'member')
+    const cOther = await cAccount('csecother', 'C类外部门成员', cDeptB.id, 'member')
+    const cDev = await cAccount('csecdev', 'C类开发者乙', cDeptA.id, 'developer')
+    const cDevB = await cAccount('csecdevb', 'C类外部门开发者', cDeptB.id, 'developer')
+    const cAdmin = await cAccount('csecadmin', 'C类资源管理员', cRootOrg.id, 'resource_admin')
+    const cAccounts = { cOwner, cChild, cOther, cDev, cDevB, cAdmin }
+    check('C 类回归：夹具就绪 + 角色迁移（member / developer 持 asset.self 与 nas.fs.use，member 同时获得 skill.submit）',
+      Object.values(cAccounts).every((account) => Boolean(account.token))
+      && cChild.permissions.includes('asset.self') && cChild.permissions.includes('nas.fs.use') && cChild.permissions.includes('skill.submit')
+      && cOwner.permissions.includes('asset.self') && cOwner.permissions.includes('nas.fs.use'),
+      clip({ ready: Object.values(cAccounts).map((account) => Boolean(account.token)), child: cChild.permissions }))
+    const cSkillText = (title, step, body = '') => `# ${title}\n\n## 何时使用\n验证 C 类能力：${step}。\n\n## 步骤\n1. ${step}\n2. 核对结果\n\n${body}`
+    const cPublish = async (skillId) => {
+      await api('POST', `/api/skills/${skillId}/approve`, { token: admin, body: { decision: 'approve', level: 'domain', opinion: 'C 类回归上架' } })
+      return api('POST', `/api/skills/${skillId}/publish`, { token: admin, body: {} })
+    }
+    const cS1 = (await api('POST', '/api/skills', { token: cOwner.token, body: { name: 'C类授权探针技能', summary: 'C1 授权探针', content: cSkillText('C类授权探针技能', '单独授权'), category: '研发', version: '1.0.0' } })).data
+    await cPublish(cS1.id)
+    const cG1 = (await api('POST', '/api/agents', { token: cOwner.token, body: { name: 'C类归属探针员工', attrs: { description: 'C1 归属探针', model: 'deepseek-chat', riskLevel: 'low' } } })).data.agent
+    const cG2 = (await api('POST', '/api/agents', { token: cOwner.token, body: { name: 'C类删除联动探针员工', attrs: { description: 'C1 删除联动探针', model: 'deepseek-chat', riskLevel: 'low' } } })).data.agent
+    check('C 类回归：夹具资产就绪（已上架 Skill、Agent ×2，负责人=C类负责人）', Boolean(cS1?.id && cG1?.id && cG2?.id), clip({ s1: cS1, g1: cG1?.id }))
+
+    // -- C1 接入面：REST + 工具（真实实例） -------------------------------------------
+    const mineTool = await toolRun(cOwner.token, 'my_assets', { type: 'skill' })
+    check('C1 工具：my_assets 按来源归因盘点本人资产（owner 桶含本人提交的 Skill）',
+      mineTool.isError === false && mineTool.value.owner.some((asset) => asset.id === cS1.id), clip(mineTool, 300))
+    const childAccess = await api('GET', `/api/assets/agent/${cG1.id}/access`, { token: cChild.token })
+    const otherAccess = await api('GET', `/api/assets/agent/${cG1.id}/access`, { token: cOther.token })
+    check('C1 REST：向下共享——下级部门成员对上级部门资产可用（relation=org），无关部门成员 403 并回显裁决编号',
+      childAccess.ok && childAccess.data.relation === 'org' && /^pd_/.test(childAccess.data.decisionId)
+      && otherAccess.status === 403 && otherAccess.error?.code === 'ASSET_ACCESS_DENIED' && /^pd_/.test(otherAccess.error?.decisionId ?? ''),
+      clip({ child: childAccess.data ?? childAccess.error, other: otherAccess.error }))
+    // 授权通道用 Agent 作探针：已上架且 visibility=all 的 Skill 对任何成员都是 public，测不出 grant 桶
+    const grantOrg = await api('POST', `/api/assets/agent/${cG1.id}/grants`, { token: cOwner.token, body: { subjectType: 'org', subjectId: cDeptB.id, reason: 'C 类回归：部门授权' } })
+    const grantDup = await api('POST', `/api/assets/agent/${cG1.id}/grants`, { token: cOwner.token, body: { subjectType: 'org', subjectId: cDeptB.id } })
+    const otherAfterGrant = await api('GET', `/api/assets/agent/${cG1.id}/access`, { token: cOther.token })
+    check('C1 REST：负责人把资产单独授权给部门（含下级）→ 部门成员 relation=grant；重复授权幂等',
+      grantOrg.ok && grantOrg.data.deduped === false && grantDup.ok && grantDup.data.deduped === true
+      && otherAfterGrant.ok && otherAfterGrant.data.relation === 'grant',
+      clip({ grant: grantOrg.error ?? grantOrg.data?.deduped, dup: grantDup.data?.deduped, access: otherAfterGrant.data ?? otherAfterGrant.error }))
+    const grantList = (await api('GET', `/api/assets/agent/${cG1.id}/grants`, { token: cOwner.token })).data.grants ?? []
+    const revoke = await api('DELETE', `/api/assets/agent/${cG1.id}/grants/${grantList[0]?.id}`, { token: cOwner.token })
+    const otherAfterRevoke = await api('GET', `/api/assets/agent/${cG1.id}/access`, { token: cOther.token })
+    check('C1 REST：撤销授权后部门成员不可达（403）', grantList.length === 1 && revoke.ok && otherAfterRevoke.status === 403, clip({ grants: grantList.length, revoke: revoke.error, after: otherAfterRevoke.error }))
+    const grantByNonOwner = await toolRun(cDev.token, 'asset_grant', { assetType: 'skill', assetId: cS1.id, subjectType: 'user', subjectId: cDev.id })
+    const grantByWriter = await toolRun(cDev.token, 'asset_grant', { assetType: 'agent', assetId: cG1.id, subjectType: 'user', subjectId: cDev.id })
+    const grantByResAdmin = await toolRun(cAdmin.token, 'asset_grant', { assetType: 'agent', assetId: cG1.id, subjectType: 'user', subjectId: cDevB.id })
+    check('C1 工具：非负责人不能授权；管理员口径不取 agent.write（持 agent.write 的开发者被拒），资源管理员（agent.*）放行',
+      grantByNonOwner.isError === true && /负责人|管理员/.test(grantByNonOwner.text)
+      && grantByWriter.isError === true && grantByResAdmin.isError === false,
+      clip({ nonOwner: grantByNonOwner.text, writer: grantByWriter.text, resAdmin: grantByResAdmin.value }))
+    const childDetail = await toolRun(cChild.token, 'asset_detail', { assetType: 'agent', assetId: cG1.id })
+    check('C1 工具：asset_detail 返回可用性与归因；非负责人看不到授权明细', childDetail.isError === false && childDetail.value.relation !== undefined && childDetail.value.grants === undefined, clip(childDetail.value))
+    const childBeforeMove = await api('GET', `/api/assets/agent/${cG2.id}/access`, { token: cChild.token })
+    const setOrgFar = await api('PUT', `/api/assets/agent/${cG2.id}/org`, { token: cOwner.token, body: { orgId: cDeptB.id } })
+    const setOrgPlatform = await api('PUT', `/api/assets/agent/${cG2.id}/org`, { token: cOwner.token, body: { orgId: cRootOrg.id } })
+    const childAfterMove = await api('GET', `/api/assets/agent/${cG2.id}/access`, { token: cChild.token })
+    const ownerByOwner = await api('PUT', `/api/assets/agent/${cG1.id}/owner`, { token: cOwner.token, body: { ownerId: cDev.id } })
+    const ownerByAdmin = await api('PUT', `/api/assets/agent/${cG2.id}/owner`, { token: cAdmin.token, body: { ownerId: cDev.id } })
+    check('C1 REST：负责人只能把归属改到本人部门或平台直属（改到无关部门 403）；平台直属不自动全员放开——原下级部门成员不再可达；指定负责人仅管理员可执行',
+      childBeforeMove.ok && setOrgFar.status === 403 && setOrgPlatform.ok && childAfterMove.status === 403 && ownerByOwner.status === 403 && ownerByAdmin.ok,
+      clip({ before: childBeforeMove.data?.relation, far: setOrgFar.error, platform: setOrgPlatform.error, child: childAfterMove.error, byOwner: ownerByOwner.error, byAdmin: ownerByAdmin.data ?? ownerByAdmin.error }))
+    const offline = await toolRun(cOwner.token, 'asset_offline', { assetType: 'skill', assetId: cS1.id, reason: 'C 类回归：弃用' })
+    const s1After = await api('GET', `/api/skills/${cS1.id}`, { token: admin })
+    check('C1 工具：负责人可经 asset_offline 弃用本人 Skill', offline.isError === false && s1After.ok && s1After.data.status === 'deprecated', clip({ offline: offline.text, status: s1After.data?.status }))
+    const options = await api('GET', `/api/assets/scope/options?assetType=agent&assetId=${cG2.id}&q=${encodeURIComponent('C类')}`, { token: cAdmin.token })
+    check('C1 REST：可授权对象候选返回组织与在册成员（资源管理员经 asset.self 进入，管理员视角全量）', options.ok && options.data.orgs.some((org) => org.id === cDeptB.id) && options.data.users.some((user) => user.id === cDev.id), clip(options.data ?? options.error))
+    // 删除联动：授权 → 删除资产 → 授权记录随资产消失（资产已不存在时授权明细按不可用处理）
+    const g2Grant = await toolRun(cAdmin.token, 'asset_grant', { assetType: 'agent', assetId: cG2.id, subjectType: 'org', subjectId: cDeptB.id })
+    const g2GrantsBefore = (await api('GET', `/api/assets/agent/${cG2.id}/grants`, { token: cAdmin.token })).data.grants.length
+    const g2Delete = await api('DELETE', `/api/agents/${cG2.id}`, { token: cAdmin.token })
+    const g2GrantsAfter = await api('GET', `/api/assets/agent/${cG2.id}/grants`, { token: cAdmin.token })
+    check('C1：删除资产联动清理授权记录', g2Grant.isError === false && g2GrantsBefore === 1 && g2Delete.ok && g2GrantsAfter.status === 403, clip({ grantOk: g2Grant.isError, before: g2GrantsBefore, del: g2Delete.error ?? g2Delete.status, after: g2GrantsAfter.status, afterErr: g2GrantsAfter.error }, 600))
+
+    // -- C1 × MCP：归属通道作为隐式策略（清单只回可调用的服务） ------------------------
+    // 服务由资源管理员登记并指定归属研发部：归属通道按「归属组织 ∩ 有负责人」判定，同部门成员可见、无关部门不可见
+    const cMcp = (await api('POST', '/api/mcp/services', { token: cAdmin.token, body: { name: 'C类归属探针服务', description: 'C1 MCP 归属通道探针', orgId: cDeptA.id, endpoint: 'https://c-mcp.example.com/mcp', transport: 'http', mode: 'external', tools: [{ name: 'probe_read', description: '只读探针', riskLevel: 'read' }, { name: 'probe_write', description: '写探针', riskLevel: 'write' }] } })).data
+    const mcpSameDept = await toolRun(cDev.token, 'mcp_service_list', {})
+    const mcpOtherDept = await toolRun(cDevB.token, 'mcp_service_list', {})
+    check('C1 × MCP：mcp_service_list 只回可调用的服务——归属研发部的服务对同部门成员可见（归属通道），无关部门不可见；登记时写入负责人',
+      Boolean(cMcp?.id) && mcpSameDept.isError === false && mcpOtherDept.isError === false
+      && mcpSameDept.value.services.some((service) => service.id === cMcp.id) && !mcpOtherDept.value.services.some((service) => service.id === cMcp.id)
+      && cMcp.ownerId === cAdmin.id,
+      clip({ mcp: cMcp?.id, same: mcpSameDept.value?.services?.map((s) => s.name), other: mcpOtherDept.value?.services?.map((s) => s.name), ownerId: cMcp?.ownerId }, 500))
+
+    // -- C2：NAS 成员文件访问面（真实实例 + stub 网关） ------------------------------
+    // NAS 由资源管理员登记（开发者无 nas.write），接入组织锚点（orgRoot）指向 C 类回归集团，再把归属改到研发部：
+    // 平台组成员经归属通道（向下共享）可达；数据权限作用域按名字推导 = /集团/研发部/平台组，祖先目录只读可列
+    const cScopeDir = `/${cRootOrg.name}/${cDeptA.name}/${cDeptA1.name}`
+    const cNasMissing = { ok: false, error: { message: 'NAS 未创建' } }
+    const cNas = (await api('POST', '/api/nas', { token: cAdmin.token, body: { name: 'C类成员访问探针NAS', attrs: { description: 'C2 成员访问面探针', gatewayUrl: `http://127.0.0.1:${NAS_GW_PORT}/mcp`, accessToken: NAS_GW_TOKEN, nasIp: NAS_GW_IP, orgRoot: cRootOrg.id } } })).data
+    const cNasOrg = cNas?.id ? await api('PUT', `/api/assets/nas/${cNas.id}/org`, { token: cAdmin.token, body: { orgId: cDeptA.id } }) : cNasMissing
+    if (cNas?.id) await api('POST', `/api/nas/${cNas.id}/transition`, { token: admin, body: { action: 'online' } })
+    const nasStatus = cNas?.id ? (await api('GET', `/api/nas/${cNas.id}`, { token: admin })).data?.status : undefined
+    const rulesNow = (await api('GET', '/api/nas/authz/rules', { token: admin })).data
+    // 平台侧强制的 deny 例外（观察模式下网关不拦截，成员面必须拦截）：对原本经「祖先目录只读」可列的集团目录显式拒绝
+    const excDeny = cNas?.id ? await api('POST', '/api/nas/authz/exceptions', { token: admin, body: { effect: 'deny', nasId: cNas.id, path: `/${cRootOrg.name}`, ops: ['read'], userIds: [cChild.id], note: 'C 类回归：平台侧强制拒绝' } }) : cNasMissing
+    const listRoot = await toolRun(cChild.token, 'nas_fs_list', { nasId: cNas?.id ?? 'nas_missing', path: '/' })
+    const listDenied = await toolRun(cChild.token, 'nas_fs_list', { nasId: cNas?.id ?? 'nas_missing', path: `/${cRootOrg.name}` })
+    check('C2：成员面由平台侧强制执行数据权限引擎——观察模式（observeOnly=true，网关不拦截）下 deny 例外仍被拒；成员经归属通道可达，祖先目录只读可列',
+      Boolean(cNas?.id) && cNasOrg.ok && nasStatus === 'online' && rulesNow?.observeOnly === true && excDeny.ok
+      && listRoot.isError === false && Array.isArray(listRoot.value?.files)
+      && listDenied.isError === true && /成员文件访问被拒绝/.test(listDenied.text) && /exception\.deny/.test(listDenied.text),
+      clip({ nas: cNas?.id, org: cNasOrg.error ?? cNasOrg.data?.orgId, nasStatus, observeOnly: rulesNow?.observeOnly, excDeny: excDeny.error, root: listRoot.text, denied: listDenied.text }, 500))
+    const restDenied = await api('GET', `/api/nas/${cNas?.id ?? 'nas_missing'}/fs?path=${encodeURIComponent(`/${cRootOrg.name}`)}`, { token: cChild.token })
+    const restRoot = await api('GET', `/api/nas/${cNas?.id ?? 'nas_missing'}/fs?path=${encodeURIComponent('/')}`, { token: cChild.token })
+    check('C2：REST 面与工具面同口径（成员经 nas.fs.use 进入；deny 路径 403 回显裁决编号）',
+      restDenied.status === 403 && restDenied.error?.code === 'NAS_MEMBER_ACCESS_DENIED' && /^pd_/.test(restDenied.error?.decisionId ?? '') && restRoot.ok,
+      clip({ denied: restDenied.error, root: restRoot.error ?? restRoot.status }))
+    const cMachine = (await api('POST', '/api/authn/principals', { token: admin, body: { name: 'c2-machine', refType: 'external', scopes: ['console.login', 'nas.fs.use'] } })).data
+    const cMachineToken = (await api('POST', '/api/auth/client-credentials', { body: { clientId: cMachine.clientId, clientSecret: cMachine.clientSecret } })).data?.token
+    const machineList = await toolRun(cMachineToken, 'nas_fs_list', { nasId: cNas?.id, path: '/' })
+    check('C2：机器身份不走成员文件访问面（即便持有 nas.fs.use）', machineList.isError === true && /机器身份不走成员文件访问面/.test(machineList.text), clip(machineList.text))
+    const uploadLocal = await toolRun(cChild.token, 'nas_fs_upload', { nasId: cNas.id, destPath: `${cScopeDir}/c-member.txt`, localFile: 'C:/Windows/win.ini' })
+    const uploadOk = await toolRun(cChild.token, 'nas_fs_upload', { nasId: cNas.id, destPath: `${cScopeDir}/c-member.txt`, contentBase64: Buffer.from('C 类成员面上传内容', 'utf8').toString('base64') })
+    check('C2：成员面上传只收 contentBase64（平台本地路径被拒），在自己的作用域目录内上传成功', uploadLocal.isError === true && /不接受平台本地路径/.test(uploadLocal.text) && uploadOk.isError === false, clip({ local: uploadLocal.text, ok: uploadOk.value ?? uploadOk.text }))
+    const adminList = await toolRun(admin, 'nas_fs_list', { nasId: cNas.id, path: `/${cRootOrg.name}` })
+    check('C2：管理员面（nas.write）不受成员面例外约束', adminList.isError === false, clip(adminList.text))
+
+    // -- C3：Skill 员工自助工具面 ------------------------------------------------------
+    const cS3 = (await api('POST', '/api/skills', { token: cChild.token, body: { name: 'C类成员技能', summary: 'C3 探针', content: cSkillText('C类成员技能', '员工自助工具面', '这是一个足够长的说明段落，用来满足静态扫描的最小长度要求。'), category: '研发', version: '1.0.0', packageBase64: Buffer.from('PK\u0003\u0004c3-package-v1', 'utf8').toString('base64') } })).data
+    const skillMine = await toolRun(cChild.token, 'skill_mine', {})
+    check('C3：普通成员（member，现持 skill.submit）可提交 Skill；skill_mine 列出本人 Skill（含在途）',
+      Boolean(cS3?.id) && skillMine.isError === false && skillMine.value.skills.some((skill) => skill.id === cS3.id && skill.versionStatus !== undefined), clip({ s3: cS3?.id, mine: skillMine.text }))
+    const updateByOther = await toolRun(cDev.token, 'skill_update', { skillId: cS3.id, summary: '越权修改' })
+    const updateByOwner = await toolRun(cChild.token, 'skill_update', { skillId: cS3.id, summary: 'C3 探针（已更新）', tags: ['研发', '脚本'] })
+    check('C3：skill_update 写边界在服务层按作者裁定（非作者被拒；作者可改市场信息，首个类目名标签同时作为分类）',
+      updateByOther.isError === true && /作者/.test(updateByOther.text) && updateByOwner.isError === false && updateByOwner.value.summary === 'C3 探针（已更新）' && updateByOwner.value.category === '研发',
+      clip({ other: updateByOther.text, owner: updateByOwner.value ?? updateByOwner.text }))
+    await cPublish(cS3.id)
+    const replaceBlocked = await toolRun(cChild.token, 'skill_package_replace', { skillId: cS3.id, packageBase64: Buffer.from('PK\u0003\u0004c3-package-v2', 'utf8').toString('base64'), content: cSkillText('C类成员技能', '阻断探针', '```sh\nrm -rf / --no-preserve-root\n```') })
+    const replaceOk = await toolRun(cChild.token, 'skill_package_replace', { skillId: cS3.id, packageBase64: Buffer.from('PK\u0003\u0004c3-package-v2', 'utf8').toString('base64'), content: cSkillText('C类成员技能', '替换探针', '这是替换后的说明段落，内容足够长以通过最小长度检查。') })
+    check('C3：skill_package_replace 替换前重新静态扫描——阻断级内容被拒，正常内容替换成功并带扫描结果',
+      replaceBlocked.isError === true && /阻断级/.test(replaceBlocked.text) && replaceOk.isError === false && replaceOk.value.rescanned === true,
+      clip({ blocked: replaceBlocked.text, ok: replaceOk.value ?? replaceOk.text }))
+    const cAgentForFetch = (await api('POST', '/api/agents', { token: cOwner.token, body: { name: 'C类取用探针员工', attrs: { description: 'C3 取用计量探针', model: 'deepseek-chat', riskLevel: 'low' } } })).data
+    const cFetchCc = await api('POST', '/api/auth/client-credentials', { body: { clientId: cAgentForFetch.credential.clientId, clientSecret: cAgentForFetch.credential.clientSecret } })
+    const skillGet = await mcpToolRun(cFetchCc.data.token, 'skill_get', { skillId: cS3.id })
+    const skillPkg = await mcpToolRun(cFetchCc.data.token, 'skill_package', { skillId: cS3.id })
+    const fetchEvents = (await api('GET', `/api/usage/events?resource=${encodeURIComponent(`skill:${cS3.id}`)}&limit=50`, { token: admin })).data?.items ?? []
+    check('C3：skill_get / skill_package 取用自动计量，机器主体按 agent:<id> 归因（不再恒记成个人）',
+      skillGet.isError === false && String(skillGet.value?.content ?? '').includes('C类成员技能') && /^PK/.test(Buffer.from(String(skillPkg.value?.packageBase64 ?? ''), 'base64').toString('latin1'))
+      && fetchEvents.some((event) => /^agent:/.test(String(event.subject ?? ''))),
+      clip({ get: skillGet.text.slice(0, 120), pkg: skillPkg.isError, subjects: fetchEvents.map((event) => event.subject) }))
+
+    // -- C7：agent_invoke 工具（复用服务层单点实现 + 目标级裁决） ----------------------
+    // 点名调用经模型网关：deepseek-chat 目录条目重指本段 stub（同 A2A 段套路，后续段落各自重指、互不影响）
+    const c7Stub = createServer((req, res) => {
+      if ((req.url ?? '').endsWith('/chat/completions')) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ choices: [{ message: { role: 'assistant', content: 'C7 自测应答：模型直答。' } }], usage: { prompt_tokens: 20, completion_tokens: 10 } }))
+        return
+      }
+      res.writeHead(404).end('{}')
+    })
+    await new Promise((resolve) => c7Stub.listen(0, '127.0.0.1', resolve))
+    const c7Model = await api('POST', '/api/modelgw/models', { token: admin, body: { slug: 'deepseek-chat', displayName: 'DeepSeek Chat（C7 自测 stub）', provider: 'deepseek', endpoint: `http://127.0.0.1:${c7Stub.address().port}/v1`, apiKey: 'stub-key', costCentsPerKTokens: 0 } })
+    check('C7 前置：deepseek-chat 重指本段 stub', c7Model.ok, JSON.stringify(c7Model.error))
+    await api('POST', `/api/agents/${cG1.id}/sso-client`, { token: admin, body: { redirectUris: ['http://127.0.0.1:3090/auth/oidc/callback'] } })
+    await api('PATCH', `/api/agents/${cG1.id}`, { token: cOwner.token, body: { attrs: { dataClass: 'internal' } } })
+    await api('POST', `/api/agents/${cG1.id}/transition`, { token: ops, body: { action: 'submit_trial' } })
+    const cOnlineReq = await api('POST', `/api/agents/${cG1.id}/transition`, { token: ops, body: { action: 'online' } })
+    const cOnlineApproval = cOnlineReq.ok ? await api('POST', `/api/approvals/${cOnlineReq.data.approval.id}/decide`, { token: approver, body: { decision: 'approve', opinion: 'C7 探针上线', confirmed: true } }) : { ok: false, error: cOnlineReq.error }
+    check('C7 前置：目标 Agent 经试运行 → 上线审批通过（online）', cOnlineApproval.ok && cOnlineApproval.data?.status !== 'rejected', clip({ req: cOnlineReq.error ?? cOnlineReq.data?.approval?.id, decide: cOnlineApproval.error ?? cOnlineApproval.data?.status }))
+    const cCallerA = (await api('POST', '/api/agents', { token: cDev.token, body: { name: 'C类同部门调用员工', attrs: { description: 'C7 同部门调用方', model: 'deepseek-chat', riskLevel: 'low' } } })).data
+    const cCallerB = (await api('POST', '/api/agents', { token: cDevB.token, body: { name: 'C类外部门调用员工', attrs: { description: 'C7 无关组织调用方', model: 'deepseek-chat', riskLevel: 'low' } } })).data
+    const cTokenA = (await api('POST', '/api/auth/client-credentials', { body: { clientId: cCallerA.credential.clientId, clientSecret: cCallerA.credential.clientSecret } })).data.token
+    const cTokenB = (await api('POST', '/api/auth/client-credentials', { body: { clientId: cCallerB.credential.clientId, clientSecret: cCallerB.credential.clientSecret } })).data.token
+    const invokeSame = await mcpToolRun(cTokenA, 'agent_invoke', { agentId: cG1.id, message: 'C7 同部门点名' })
+    const invokeOther = await mcpToolRun(cTokenB, 'agent_invoke', { agentId: cG1.id, message: 'C7 越权点名' })
+    check('C7：agent_invoke 复用服务层单点实现——同部门 Agent 凭证点名成功并带 relation / decisionId；无关组织被拒',
+      invokeSame.isError === false && invokeSame.value?.ok === true && invokeSame.value.relation === 'org_member' && /^pd_/.test(invokeSame.value.decisionId)
+      && invokeOther.isError === true && /归属关系/.test(invokeOther.text),
+      clip({ same: invokeSame.value ?? invokeSame.text, other: invokeOther.text }, 500))
+    const invokeRest = await api('POST', `/api/agents/${cG1.id}/a2a/invoke`, { token: cTokenA, body: { message: 'C7 REST 同口径' } })
+    check('C7：REST /a2a/invoke 改为同一单点实现的薄封装——与工具面结果同构（relation / decisionId 回显）',
+      invokeRest.ok && invokeRest.data.ok === true && invokeRest.data.relation === 'org_member' && /^pd_/.test(invokeRest.data.decisionId), clip(invokeRest.data ?? invokeRest.error, 500))
+    const denyAudit = (await api('GET', '/api/audit/logs?type=authz&q=' + encodeURIComponent(`agent.invoke(owner:${cG1.id})`) + '&limit=20', { token: admin })).data?.items ?? []
+    check('C7：被拒的点名片留痕（audit.authz.denied，point 指向被调 Agent）', denyAudit.length >= 1, clip(denyAudit.slice(0, 1)))
+    c7Stub.close()
   }
 
   section('凭证零进平台（红线一 · T-24 全目录扫描）')
