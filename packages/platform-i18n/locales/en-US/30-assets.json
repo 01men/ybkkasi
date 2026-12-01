@@ -465,5 +465,7 @@
   "高风险 Skill 才需要安全加签，当前等待领域审批": "Only high-risk Skills require the security countersign; currently awaiting domain review",
   "（手工配置凭证，未走接入码）": "(credentials configured manually, no enrollment code)",
   "（跨分支所领导部门「{org}」）": " (cross-branch led department \"{org}\")",
-  "（需走审批申请例外）": " (approval-based exception required)"
+  "（需走审批申请例外）": " (approval-based exception required)",
+  "同名 Skill「{name}」已存在，仅作者本人或平台管理员可追加版本": "A Skill named \"{name}\" already exists; only its author or a platform administrator can append a new version",
+  "无法解析调用者的归属组织，提交已拒绝（fail-closed）": "The caller's home organization could not be resolved; the submission was rejected (fail-closed)"
 }

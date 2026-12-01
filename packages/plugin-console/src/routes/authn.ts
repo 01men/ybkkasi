@@ -132,6 +132,15 @@ export function registerAuthnRoutes(ctx: Context, deps: AuthnRouteDeps): void {
 
   guarded('POST', '/api/authn/mcp-tokens', 'console.login', (exchange) => {
     const info = caller(exchange)
+    // A5：个人接入令牌仅限员工本人签发。console.login 并非人类专属——持该权限点的机器主体
+    // 此前可以给自己签 30~90 天的长效令牌，绕开 client-credentials 的 2 小时短时口径。
+    if (info.kind !== 'human') {
+      ctx.platformBus.emit('audit.authz.denied', {
+        actorId: info.principalId, actorName: info.name, point: 'authn.mcp_token.issue(human-only)', path: exchange.path,
+      })
+      exchange.fail(403, 'FORBIDDEN', t('个人接入令牌仅限员工本人签发，机器凭证请使用 client-credentials 短时令牌'))
+      return
+    }
     const input = body<{ label?: string; ttlHours?: number }>(exchange)
     const label = String(input.label ?? '').trim()
     if (label === '' || label.length > 100) throw new Error(t('label 必填（≤100 字，用于在令牌列表中识别用途）'))
@@ -194,8 +203,10 @@ export function registerAuthnRoutes(ctx: Context, deps: AuthnRouteDeps): void {
     const info = caller(exchange)
     const jti = exchange.params['jti']!
     const token = ctx.authn.tokens().get(jti)
-    // 非本人的令牌按不存在处理（不泄露他人令牌存在性）；管理员吊销走既有 DELETE /api/authn/tokens/:jti
-    if (!token || token.principalId !== info.principalId) {
+    // 非本人的令牌按不存在处理（不泄露他人令牌存在性）；管理员吊销走既有 DELETE /api/authn/tokens/:jti。
+    // A5：本端点只作用于个人接入令牌（issuedBy=mcp-config）——此前仅比对 principalId，
+    // 员工可凭 jti 吊销自己名下的任意令牌（含会话 / 刷新 / 交换令牌）。
+    if (!token || token.principalId !== info.principalId || token.issuedBy !== 'mcp-config') {
       exchange.fail(404, 'NOT_FOUND', t('令牌不存在：{jti}', { jti: jti.slice(0, 8) }))
       return
     }

@@ -10,6 +10,8 @@
  * 安全语义（与 OIDC 授权码互补：标准 RP 走 /oauth/authorize，任意 entryUrl 零改造直达走本通道）：
  *   - 一次性（redeem 即消费，重放拒绝）+ 短时（默认 120s，ENTRY_TICKET_TTL_SECONDS 可调 30~600）；
  *   - 票据为 256bit 随机值（不可穷举），仅经 https 传输且不落目标应用日志（URL fragment 不进服务端）；
+ *   - 落库只存票据的 sha256（A6，2026-12-01）：明文仅随签发响应出现一次，与接入码同口径——
+ *     此前明文直接作主键，存储或备份一旦泄露，未过期票据即可被兑成登录会话；
  *   - 兑换时实时校验用户状态（冻结/离职即时失效）；agent 票据在签发侧校验「owner / 绑定用户 / 管理员」，
  *     兑换侧不做资源级授权（授权语义在签发时已定格并审计）；
  *   - 签发与兑换均入审计（可按 *.entry.ticket.* 检索直达链路）。
@@ -17,11 +19,11 @@
 import { randomBytes } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import { Service } from '@deepseek-ai/cordis'
-import { type Collection, type RecordBase } from '../../platform-core/src/index.ts'
+import { sha256Hex, type Collection, type RecordBase } from '../../platform-core/src/index.ts'
 import { t } from '../../platform-i18n/src/index.ts'
 
 export interface EntryTicketRecord extends RecordBase {
-  /** 票据本体即主键（etk_ + 256bit 随机值）；兑换后立即置 consumedAt。
+  /** 主键 = 票据明文的 sha256（明文 etk_ + 256bit 随机值只在签发响应里出现一次，不落库）；兑换后立即置 consumedAt。
    *  refType 'self'：登录人类自助签发（交接清单 G1 跨源自举回跳），refId 即签发人 userId。 */
   refType: 'agent' | 'app' | 'self'
   refId: string
@@ -77,7 +79,7 @@ export class EntryTicketService extends Service {
     const ticket = 'etk_' + randomBytes(32).toString('base64url')
     const expiresAt = new Date(Date.now() + ttlSeconds * 1000).toISOString()
     this.tickets().insert({
-      id: ticket,
+      id: sha256Hex(ticket),
       refType: input.refType,
       refId: input.refId,
       userId: input.userId,
@@ -92,7 +94,8 @@ export class EntryTicketService extends Service {
    * 票据熵 256bit 且一次性，不做 IP 限流（错误尝试无爆破收益，锁定只会伤及共享出口的正常用户）。
    */
   redeem(ticket: string, clientIp: string): { refType: EntryTicketRecord['refType']; refId: string; expiresAt: string; identity: EntryTicketIdentity } {
-    const record = this.tickets().get(String(ticket ?? ''))
+    // 按明文的 sha256 检索（库内不存明文）；无论票据是否存在，都做同一次哈希运算，不因不存在而提前返回
+    const record = this.tickets().get(sha256Hex(String(ticket ?? '')))
     if (!record) throw new Error(t('入场票据无效'))
     if (record.consumedAt) throw new Error(t('入场票据已被使用（一次性，防重放）'))
     if (new Date(record.expiresAt).getTime() < Date.now()) throw new Error(t('入场票据已过期，请从控制台重新打开'))

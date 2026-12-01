@@ -19,19 +19,17 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
    *   'all' → 公开；'orgs' → 仅 targetOrgs 内的调用者；'groups'（前端未提供编辑面，
    *   存量数据按 fail-closed 处理）与在途项（待审批/扫描中/驳回）→ 仅作者与管理面可见。
    * 返回 true=可见；对不可见 Skill 的详情/下载/安装按不存在处理（不泄露存在性）。
+   * A3（2026-12-01）：判定本体下沉到 skillHub.visibleTo（REST、工具面、面板、门户所有出口共用），
+   * 'orgs' 的匹配升级为「调用者可达组织范围」——主归属 + 兼任 + 祖先链（向下共享）。
    */
-  const skillVisibleTo = (skill: SkillRecord, exchange: HttpExchange): boolean => {
-    const info = caller(exchange)
-    const actorId = info.userId ?? info.principalId
-    if (info.permissions.includes('*') || info.permissions.includes('skill.approve') || info.permissions.includes('skill.publish')) return true
-    if (skill.authorId === actorId) return true
-    if (skill.status !== 'published' && skill.status !== 'deprecated') return false
-    if (skill.visibility === 'all') return true
-    if (skill.visibility === 'orgs') {
-      const orgId = info.userId ? ctx.iam.users().get(info.userId)?.orgId : undefined
-      return Boolean(orgId && skill.targetOrgs.includes(orgId))
-    }
-    return false
+  const viewerOf = (exchange: HttpExchange) => ctx.skillHub.viewerOf(caller(exchange))
+  const skillVisibleTo = (skill: SkillRecord, exchange: HttpExchange): boolean =>
+    ctx.skillHub.visibleTo(skill, viewerOf(exchange))
+
+  /** 不可见一律按不存在处理（与「真不存在」同一文案同一状态码，不泄露存在性）。 */
+  const requireVisible = (skill: SkillRecord, exchange: HttpExchange): SkillRecord => {
+    if (!skillVisibleTo(skill, exchange)) throw new Error(t('Skill 不存在：{id}', { id: skill.id }))
+    return skill
   }
 
   /** 非管理面/作者视角剔除版本内嵌包体（packageBase64 可达数十 MB 且为受控分发物，P1-02）。 */
@@ -47,7 +45,7 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
   const skillView = (skill: SkillRecord, exchange: HttpExchange): SkillRecord => {
     if (!skillVisibleTo(skill, exchange)) throw new Error(t('Skill 不存在：{id}', { id: skill.id }))
     const info = caller(exchange)
-    const privileged = info.permissions.includes('*') || info.permissions.includes('skill.approve') || info.permissions.includes('skill.publish')
+    const privileged = ctx.skillHub.isPrivileged(info.permissions)
       || skill.authorId === (info.userId ?? info.principalId)
     return privileged ? skill : stripPackages(skill)
   }
@@ -91,23 +89,20 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
       // P1-02：在途清单（待审批/扫描中/驳回）只对作者本人与审批/发布管理面开放——
       // 普通成员（skill.read）此前可见全部在途项及其完整内容
       const info = caller(exchange)
-      const gatekeeper = info.permissions.includes('*') || info.permissions.includes('skill.approve') || info.permissions.includes('skill.publish')
+      const gatekeeper = ctx.skillHub.isPrivileged(info.permissions)
       return { skills: ctx.skillHub.skills().find((skill) => ['pending_approval', 'scanning', 'rejected'].includes(skill.status))
         .filter((skill) => gatekeeper || skill.authorId === (info.userId ?? info.principalId)).map(enrich) }
     }
     // 市场列表含在途项（待审批/扫描中，排最前带状态徽标）：审批人无需切页即可看到待办；
-    // P1-02：按调用者可见性裁决（visibility 收敛 + 在途项仅作者/管理面），并剔除版本包体
+    // P1-02 / A3：可见性在服务层收敛（visibility + 在途项仅作者/管理面），并剔除版本包体
     const skills = ctx.skillHub.search({
       q: exchange.query.get('q') ?? undefined,
       category: exchange.query.get('category') ?? undefined,
       tag: exchange.query.get('tag') ?? undefined,
       sort: (exchange.query.get('sort') ?? 'downloads') as 'downloads' | 'rating' | 'updated',
       includePending: true,
-    }).filter((skill) => skillVisibleTo(skill, exchange))
-      .map((skill) => {
-        const view = skillView(skill, exchange)
-        return enrich(view)
-      })
+      viewer: viewerOf(exchange),
+    }).map((skill) => enrich(skillView(skill, exchange)))
     return { skills, categories: ctx.skillHub.categories(), ...(heat ? { heatAxis: heat.axis } : {}) }
   })
 
@@ -120,12 +115,14 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
   guarded('POST', '/api/skills', 'skill.submit', (exchange) => {
     const input = body<{ name: string; category?: string; tags?: string[]; summary?: string; description?: string; content: string; version?: string; changelog?: string; visibility?: 'all' | 'orgs' | 'groups'; applicableModels?: string[]; deps?: string[]; packageBase64?: string }>(exchange)
     const info = caller(exchange)
-    const user = info.userId ? ctx.iam.users().get(info.userId) : undefined
+    // A2：署名与归属一律取令牌身份（resolveAuthor），解析不出归属组织即拒绝（此前机器主体回落 org_unknown）
+    const author = ctx.skillHub.resolveAuthor(info)
+    if (!author) throw new Error(t('无法解析调用者的归属组织，提交已拒绝（fail-closed）'))
     const skill = ctx.skillHub.submit({
       ...input,
-      authorId: info.userId ?? info.principalId,
-      authorName: info.name,
-      orgId: user?.orgId ?? 'org_unknown',
+      ...author,
+      // A1：同名 Skill 已存在时，仅作者本人或管理员（* / skill.publish）可追加版本
+      asAdmin: ctx.skillHub.canAppendForOthers(info.permissions),
     })
     return { id: skill.id, status: skill.status, findings: skill.versions.at(-1)?.findings ?? [], hasPackage: Boolean(skill.versions.at(-1)?.packageBase64) }
   })
@@ -213,7 +210,11 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
 
   guarded('POST', '/api/skills/:id/install', 'skill.install', (exchange) => {
     const { agentId, version } = body<{ agentId: string; version?: string }>(exchange)
-    const skill = ctx.skillHub.detail(exchange.params['id']!)
+    // A3：不可见的 Skill 按不存在处理（此前 install 绕过可见性裁决）。
+    // 注：安装会回填目标 Agent 的关联 Skill，但不校验调用者对该 Agent 的管理权——
+    // 「开发者把市场 Skill 装进同部门 Agent」是既有产品路径（见 selftest Skill 流水线段），
+    // 是否收口为 Agent 管理权属产品决策，不在本轮 A 类清单范围内。
+    const skill = requireVisible(ctx.skillHub.detail(exchange.params['id']!), exchange)
     const result = ctx.skillHub.install(skill.id, version ?? skill.currentVersion, agentId, caller(exchange).name)
     changeLog(exchange, 'skill.install', 'skill', skill.id, skill.name, `→ ${agentId}`)
     return result
@@ -228,15 +229,16 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
   guarded('POST', '/api/skills/:id/rate', 'skill.read', (exchange) => {
     const { stars } = body<{ stars: number }>(exchange)
     const info = caller(exchange)
+    // A3：评分只对调用者可见的 Skill 开放（此前 rate 路由绕过可见性裁决）
+    requireVisible(ctx.skillHub.detail(exchange.params['id']!), exchange)
     return ctx.skillHub.rate(exchange.params['id']!, info.userId ?? info.principalId, stars)
   })
 
   guarded('POST', '/api/skills/:id/download', 'skill.read', (exchange) => {
     const { version } = body<{ version?: string }>(exchange)
     const info = caller(exchange)
-    const skill = ctx.skillHub.detail(exchange.params['id']!)
     // P1-02：包下载按同一可见性裁决（普通成员只能拿可见 Skill 的包，跨组织/受限项拒绝）
-    if (!skillVisibleTo(skill, exchange)) throw new Error(t('Skill 不存在：{id}', { id: skill.id }))
+    const skill = requireVisible(ctx.skillHub.detail(exchange.params['id']!), exchange)
     const result = ctx.skillHub.download(skill.id, version ?? skill.currentVersion, { id: info.userId ?? info.principalId, name: info.name })
     // 使用留痕（2026-11-02）：下载即使用事实，逐次落审计（成员经 actorId 关联）
     changeLog(exchange, 'skill.download', 'skill', skill.id, skill.name, `v${version ?? skill.currentVersion} · by=${info.name}`)
@@ -245,9 +247,8 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
 
   /** skill.zip 包下载：与 NAS 上架产物同源（提交携带的原始包或 SKILL.md 现场打包）。 */
   guarded('GET', '/api/skills/:id/package', 'skill.read', (exchange) => {
-    const skill = ctx.skillHub.detail(exchange.params['id']!)
     // P1-02：原始包下载按同一可见性裁决（与 download/install 同口径，不可见按不存在处理）
-    if (!skillVisibleTo(skill, exchange)) throw new Error(t('Skill 不存在：{id}', { id: exchange.params['id'] }))
+    const skill = requireVisible(ctx.skillHub.detail(exchange.params['id']!), exchange)
     const info = caller(exchange)
     const pkgVersion = exchange.query.get('version') ?? skill.currentVersion
     const pkg = ctx.skillHub.packageOf(skill.id, pkgVersion)

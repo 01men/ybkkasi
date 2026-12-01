@@ -68,12 +68,14 @@ export class PortalFeedService extends Service {
    * 已上架技能包字节（downloadUrl 的应答端；api.md v1.1 §4.7：须携带门户登录令牌）。
    * 仅 status=published 的当前已发布版本可取；经 skillHub.download 登记下载计量
    * （内部自带容错），再取与 NAS 上架产物同源的 zip 字节。
+   * A3：取包与清单同口径——只服务 visibility='all' 的公开项，组织受限项按不存在处理（此前任何
+   * 有效令牌都能下载 orgs / groups 项的完整包）。
    * 审计口径（谁在下载）：actor=解析出的平台用户，detail 带令牌通道与来源 IP。
    */
   skillPackage(skillId: string, downloader: { id: string; name: string; via: string; ip?: string }): { buffer: Buffer; filename: string } | undefined {
     try {
       const skill = this.ctx.skillHub.skills().get(skillId)
-      if (!skill || skill.status !== 'published') return undefined
+      if (!skill || skill.status !== 'published' || (skill.visibility ?? 'all') !== 'all') return undefined
       const version = skill.currentVersion
       const published = skill.versions.find((item) => item.version === version && item.status === 'published')
       if (!published) return undefined

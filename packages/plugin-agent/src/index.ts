@@ -10,7 +10,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { Service } from '@deepseek-ai/cordis'
 import { createHash } from 'node:crypto'
 import {
-  PlatformEvents, newId,
+  PlatformEvents, newId, wrapPolicyDecision,
   type Collection, type RecordBase, type ResourceTypeSpec,
 } from '../../platform-core/src/index.ts'
 import { t } from '../../platform-i18n/src/index.ts'
@@ -47,6 +47,32 @@ export interface AgentUsageRecord extends RecordBase {
   dau?: number
   /** 对话用户去重统计（提报侧传 userIds，平台侧即刻哈希脱敏，同日取并集；不落明文）。 */
   userHashes?: string[]
+}
+
+/** 关系裁决接受的调用方身份形状：CallerInfo（REST）与 ToolPrincipal（工具面）的公共子集。 */
+export interface AgentActor {
+  kind: 'human' | 'machine'
+  principalId: string
+  userId?: string
+  refType?: string
+  refId?: string
+  name: string
+  permissions: string[]
+}
+
+/** 调用方与 Agent 的关系（最具体的来源在前，管理员恒排最后）。 */
+export type AgentRelation = 'owner' | 'self_machine' | 'bound_user' | 'org_member' | 'authorized' | 'admin'
+
+/** 关系裁决拒绝：REST 层转 403 并回显裁决编号与原因；拒绝事实已在服务层落 audit.authz.denied。 */
+export class AgentAccessDeniedError extends Error {
+  readonly code = 'AGENT_ACCESS_DENIED'
+  readonly decisionId: string
+  readonly decisionReasons: string[]
+  constructor(message: string, decisionId: string, decisionReasons: string[]) {
+    super(message)
+    this.decisionId = decisionId
+    this.decisionReasons = decisionReasons
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -202,9 +228,10 @@ export class AgentRegistryService extends Service {
     orgId: string
     withCredential?: boolean
   }): { agent: import('../../platform-core/src/index.ts').RecordBase & Record<string, unknown>; credential?: { principalId: string; clientId: string; clientSecret: string } } {
+    // 负责人显示名取登记人令牌身份，可信值置于展开之后——调用方 attrs 自报的同名键不得覆盖
     const attrs = {
-      ownerName: input.ownerName,
       ...(input.attrs ?? {}),
+      ownerName: input.ownerName,
     }
     this.assertModelInCatalog(attrs['model'])
     const agent = this.ctx.resourceCore.create('agent', { ...input, attrs })
@@ -242,6 +269,141 @@ export class AgentRegistryService extends Service {
 
   machinePrincipal(agentId: string) {
     return this.ctx.authn.principals().findOne((item) => item.refType === 'agent' && item.refId === agentId)
+  }
+
+  // -- 关系裁决（A4，2026-12-01）--------------------------------------------
+  // 此前关系校验只存在于 REST 的部分路由（assertAgentOwner 局部闭包），工具面的
+  // agent_metrics_report / agent_bind_user / agent_transition 只校验权限点、agentId 取自参数；
+  // 绑定路由与 A2A 点名调用更是无关系判定——而 agent.write / agent.a2a.invoke 都在
+  // 每个 Agent 机器凭证的默认 scopes 里，任一 Agent 凭证都能点名、改写、接管他人 Agent。
+  // 现把判定收到服务层，REST 与工具面共用同一口径，拒绝事实在此统一落 audit.authz.denied。
+
+  /**
+   * 调用方与 Agent 的关系（最具体的来源在前，管理员恒排最后——否则成员视角的归因里
+   * 管理员会吞掉其余所有来源）。
+   *   owner         负责人（人类）
+   *   self_machine  Agent 本体的机器凭证
+   *   bound_user    绑定用户（人类）
+   *   org_member    归属组织成员（向下共享：Agent 归属组织落在调用者部门的上级链上）
+   *   authorized    被授权者：非 Agent 本体的机器凭证（外部运行时 / 接入客户端等）且持有 agent.a2a.invoke。
+   *                 这类凭证没有默认 scopes——每一条都由管理员显式创建并逐项授权，持有该权限点
+   *                 即管理员有意开通的调用通道；区别于 Agent 凭证注册时批量获得的默认 scope。
+   *                 仅计入调用权，不计入管理权。
+   *   admin         管理员（* ∪ agent.approve ∪ agent.offline）
+   * 注意不取 agent.write：它是每个 Agent 凭证的默认权限点，取它等于任一 Agent 凭证都能维护全平台 Agent。
+   */
+  relationOf(agent: { id: string; ownerId: string; orgId: string }, actor: AgentActor): AgentRelation | undefined {
+    if (actor.kind === 'machine' && actor.refType === 'agent' && actor.refId === agent.id) return 'self_machine'
+    if (actor.kind === 'human' && actor.userId !== undefined) {
+      if (agent.ownerId === actor.userId) return 'owner'
+      if (this.bindings().findOne((item) => item.agentId === agent.id && item.userId === actor.userId)) return 'bound_user'
+    }
+    if (agent.orgId && this.orgScopeOf(actor).includes(agent.orgId)) return 'org_member'
+    if (actor.kind === 'machine' && actor.refType !== 'agent' && actor.permissions.includes('agent.a2a.invoke')) return 'authorized'
+    if (AgentRegistryService.isAgentAdmin(actor.permissions)) return 'admin'
+    return undefined
+  }
+
+  /** Agent 域管理员口径：平台超管，或持有上线审批 / 下线权限点者（资源管理员的 agent.* 展开）。 */
+  static isAgentAdmin(permissions: string[]): boolean {
+    return permissions.includes('*') || permissions.includes('agent.approve') || permissions.includes('agent.offline')
+  }
+
+  /**
+   * 管理权（变更 Agent 本身：资料 / 凭证轮换 / 绑定用户 / 指标提报 / 生命周期流转）。
+   * 仅负责人、Agent 本体机器凭证与管理员——归属组织成员不进入管理权：onboarding-prompt 的
+   * rotate 与绑定都是接管级操作，不能因同部门而放开。不满足即抛 AgentAccessDeniedError 并留痕。
+   */
+  assertManageable(agentId: string, actor: AgentActor): void {
+    if (actor.permissions.includes('*')) return
+    const agent = this.requireAgent(agentId)
+    const relation = this.relationOf(agent, actor)
+    if (relation === 'owner' || relation === 'self_machine' || relation === 'admin') return
+    const decision = wrapPolicyDecision(false, [`relation=${relation ?? 'none'}`, 'manage=owner|self|admin'])
+    this.ctx.platformBus.emit('audit.authz.denied', {
+      actorId: actor.userId ?? actor.principalId,
+      actorName: actor.name,
+      point: `agent.manage(owner:${agent.id})`,
+      path: `agent:${agent.id}`,
+      decisionId: decision.decisionId,
+      decisionReasons: decision.reasons,
+    })
+    throw new AgentAccessDeniedError(
+      t('仅平台管理员与 Agent 负责人可变更「{name}」（owner 校验，QA A-04 同款）', { name: agent.name }),
+      decision.decisionId, decision.reasons,
+    )
+  }
+
+  /**
+   * 调用权纯裁决（无副作用、不抛错）：供需要组合多个身份的调用方使用——如 A2A 的 OBO 链路
+   * 要同时看「真实发起人」与「被代表的员工机器凭证」，不能让先判失败的那个身份留下拒绝审计。
+   */
+  decideCallable(agentId: string, actor: AgentActor): { allowed: boolean; relation?: AgentRelation; decisionId: string; decisionReasons: string[] } {
+    const agent = this.requireAgent(agentId)
+    const relation = this.relationOf(agent, actor)
+    const decision = wrapPolicyDecision(relation !== undefined, relation !== undefined
+      ? [`relation=${relation}`]
+      : ['relation=none', 'callable=owner|bound_user|org_member|authorized|admin'])
+    return { allowed: relation !== undefined, ...(relation ? { relation } : {}), decisionId: decision.decisionId, decisionReasons: decision.reasons }
+  }
+
+  /**
+   * 调用权（点名调用 / A2A 协作等「使用」语义）：管理权 ∪ 绑定用户 ∪ 归属组织成员。
+   * 放行同样产出 decisionId，供调用方落审计；拒绝抛 AgentAccessDeniedError（携带裁决编号与原因）。
+   */
+  assertCallable(agentId: string, actor: AgentActor): { relation: AgentRelation; decisionId: string; decisionReasons: string[] } {
+    const verdict = this.decideCallable(agentId, actor)
+    if (verdict.allowed && verdict.relation) {
+      return { relation: verdict.relation, decisionId: verdict.decisionId, decisionReasons: verdict.decisionReasons }
+    }
+    const agent = this.requireAgent(agentId)
+    this.ctx.platformBus.emit('audit.authz.denied', {
+      actorId: actor.userId ?? actor.principalId,
+      actorName: actor.name,
+      point: `agent.invoke(owner:${agent.id})`,
+      path: `agent:${agent.id}`,
+      decisionId: verdict.decisionId,
+      decisionReasons: verdict.decisionReasons,
+    })
+    throw new AgentAccessDeniedError(
+      t('调用方与 Agent「{name}」无归属关系（非负责人 / 绑定用户 / 归属组织成员 / 管理员），已拒绝并留痕', { name: agent.name }),
+      verdict.decisionId, verdict.decisionReasons,
+    )
+  }
+
+  /** 调用者可达的组织范围：自身组织（含兼任）∪ 祖先链。机器取凭证关联资源的归属组织。 */
+  private orgScopeOf(actor: AgentActor): string[] {
+    const orgIds = new Set<string>()
+    if (actor.kind === 'human' && actor.userId) {
+      const user = this.ctx.iam.users().get(actor.userId)
+      for (const orgId of [user?.orgId, user?.primaryOrgId]) if (orgId) orgIds.add(orgId)
+    } else if (actor.refType && actor.refId) {
+      const orgId = this.ctx.resourceCore.get(actor.refType, actor.refId)?.orgId
+      if (orgId) orgIds.add(orgId)
+    }
+    const scope = new Set<string>()
+    for (const orgId of orgIds) {
+      scope.add(orgId)
+      for (const ancestor of this.ctx.iam.orgAncestorIds(orgId)) scope.add(ancestor)
+    }
+    return [...scope]
+  }
+
+  /**
+   * 负责人显示名：优先登记时落库的 attrs.ownerName。Agent 属性表 schema 未声明该字段，
+   * resourceCore.create 按 schema 白名单落库时会丢弃它——存量与新登记记录都读不到，
+   * 控制台「负责人」列恒为空（优化清单 D1）。故读侧按 ownerId 反查成员姓名兜底。
+   */
+  ownerNameOf(agent: { ownerId: string; attrs: Record<string, unknown> }): string | undefined {
+    const stored = agent.attrs['ownerName']
+    if (typeof stored === 'string' && stored !== '') return stored
+    return this.ctx.iam.users().get(agent.ownerId)?.displayName
+  }
+
+  private requireAgent(agentId: string) {
+    const agent = this.ctx.resourceCore.get('agent', agentId)
+    if (!agent) throw new Error(t('Agent 不存在：{id}', { id: agentId }))
+    return agent
   }
 
   /**

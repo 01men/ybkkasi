@@ -12,6 +12,7 @@ import { createHash } from 'node:crypto'
 import { rm, mkdir } from 'node:fs/promises'
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 // 进程内插件树（dsh 宿主挂载分节：伪造 webServer 模拟 dsh 前缀分发，不经子进程）
 import { Context } from '@deepseek-ai/cordis'
 
@@ -3889,6 +3890,262 @@ try {
       await api('DELETE', `/api/mcp/services/${p1Mcp.data.id}`, { token: admin })
     }
   }
+
+  // ================================================================ 优化清单 A 类安全加固回归（2026-12-01）
+  // 每条断言对应清单的一项：A1 同名劫持 / A2 署名伪造 / A3 可见性全覆盖 / A4 Agent 越权 / A5 个人接入令牌 / D1 负责人列。
+  // 夹具全部新建（独立组织树 + 专用账号），不触碰后续用例依赖的既有账号与资产。
+  section('优化清单 A 类安全加固回归（A1 同名劫持 / A2 署名伪造 / A3 可见性全覆盖 / A4 Agent 越权 / A5 PAT / D1 负责人列）')
+  {
+    const clip = (value, n = 240) => (JSON.stringify(value) ?? '').slice(0, n)
+    const aRoles = (await api('GET', '/api/iam/roles', { token: admin })).data.roles ?? []
+    const roleByCode = (code) => aRoles.find((r) => r.code === code)
+    const mkOrg = async (name, parentId) => (await api('POST', '/api/iam/orgs', { token: admin, body: { name, ...(parentId ? { parentId } : {}) } })).data
+    const aRoot = await mkOrg('A类回归集团')
+    const aParent = await mkOrg('A类上级部门', aRoot.id)
+    const aChild = await mkOrg('A类下级部门', aParent.id)
+    const aOther = await mkOrg('A类无关组织')
+    const mkAccount = async (username, displayName, orgId, roleCode) => {
+      const created = await api('POST', '/api/iam/users', { token: admin, body: { username, displayName, orgId, password: 'Asec@2026', roleIds: [roleByCode(roleCode).id] } })
+      const login = await api('POST', '/api/auth/login', { body: { username, password: 'Asec@2026' } })
+      return { token: login.data?.token, id: login.data?.user?.id, name: displayName, ok: created.ok && login.ok }
+    }
+    const author = await mkAccount('asecauthor', '甲作者', aChild.id, 'developer')
+    const hijacker = await mkAccount('asechijacker', '乙攻击者', aChild.id, 'developer')
+    const parentUser = await mkAccount('asecparent', '丙上级', aParent.id, 'developer')
+    const outsider = await mkAccount('asecoutsider', '丁外人', aOther.id, 'developer')
+    const reader = await mkAccount('asecreader', '戊读者', aOther.id, 'member')
+    check('A 类回归：夹具就绪（四级组织树 + 作者 / 攻击者 / 上级 / 外人 / 读者 五个专用账号）',
+      Boolean(aRoot?.id && aParent?.id && aChild?.id && aOther?.id) && [author, hijacker, parentUser, outsider, reader].every((u) => u.ok),
+      JSON.stringify({ aRoot: aRoot?.id, accounts: [author, hijacker, parentUser, outsider, reader].map((u) => u.ok) }))
+
+    // 组织祖先链（向下共享的判定基础）：进程内最小装配直测
+    const aOrgCtx = new Context()
+    await aOrgCtx.plugin(platformCore, { dataDir: join(DATA_DIR, 'a-org-ancestors'), startHttp: false })
+    await aOrgCtx.plugin(iam)
+    const oRoot = aOrgCtx.iam.createOrg({ name: '祖先链根' }, iam.SYSTEM_ACTOR)
+    const oMid = aOrgCtx.iam.createOrg({ name: '祖先链中', parentId: oRoot.id }, iam.SYSTEM_ACTOR)
+    const oLeaf = aOrgCtx.iam.createOrg({ name: '祖先链叶', parentId: oMid.id }, iam.SYSTEM_ACTOR)
+    check('A3 底座：orgAncestorIds 自直接上级到根（不含自身），根组织为空',
+      JSON.stringify(aOrgCtx.iam.orgAncestorIds(oLeaf.id)) === JSON.stringify([oMid.id, oRoot.id]) && aOrgCtx.iam.orgAncestorIds(oRoot.id).length === 0,
+      JSON.stringify(aOrgCtx.iam.orgAncestorIds(oLeaf.id)))
+    aOrgCtx.iam.orgs().update(oRoot.id, { parentId: oLeaf.id })
+    const cyclic = aOrgCtx.iam.orgAncestorIds(oLeaf.id)
+    check('A3 底座：父链成环（存量脏数据）时在重复节点处截断，不死循环', new Set(cyclic).size === cyclic.length && cyclic.length <= 2, JSON.stringify(cyclic))
+
+    const skillText = (title, step) => `# ${title}\n\n## 何时使用\n验证 A 类安全加固：${step}。\n\n## 步骤\n1. ${step}\n2. 核对结果`
+    // -- A1：同名提交不得覆盖他人 Skill ------------------------------------
+    const a1Name = 'A类同名保护探针'
+    const a1Create = await api('POST', '/api/skills', { token: author.token, body: { name: a1Name, summary: 'A1 探针', content: skillText(a1Name, '作者首次提交'), category: '办公提效', version: '1.0.0' } })
+    check('A1：作者首次提交成功（进入待审批）', a1Create.ok && a1Create.data.status === 'pending_approval', JSON.stringify(a1Create.error))
+    const a1SkillId = a1Create.data?.id
+    const a1Hijack = await api('POST', '/api/skills', { token: hijacker.token, body: { name: a1Name, summary: '被改写的简介', description: '被改写的描述', content: skillText(a1Name, '劫持者追加版本'), category: '办公提效' } })
+    check('A1：非作者同名提交被拒（不能借同名改写他人 Skill / 打回扫描态）',
+      a1Hijack.status === 400 && /仅作者本人或平台管理员/.test(a1Hijack.error?.message ?? ''), JSON.stringify(a1Hijack.error))
+    const a1Intact = await api('GET', `/api/skills/${a1SkillId}`, { token: admin })
+    check('A1：劫持尝试后原 Skill 归属与版本未被改写', a1Intact.ok && a1Intact.data.authorId === author.id && a1Intact.data.versions.length === 1 && a1Intact.data.summary === 'A1 探针',
+      JSON.stringify({ authorId: a1Intact.data?.authorId, versions: a1Intact.data?.versions?.length }))
+    const a1Audit = (await api('GET', '/api/audit/logs?type=authz&q=' + encodeURIComponent(`skill.submit(owner:${author.id})`) + '&limit=20', { token: admin })).data?.items ?? []
+    check('A1：同名劫持尝试留痕（audit.authz.denied → console.authz.denied，point 指向被劫持作者）',
+      a1Audit.some((item) => item.actorId === hijacker.id && String(item.detail ?? '').includes(`skill.submit(owner:${author.id})`)), JSON.stringify(a1Audit.slice(0, 1)))
+    const a1SelfAppend = await api('POST', '/api/skills', { token: author.token, body: { name: a1Name, summary: 'A1 探针', content: skillText(a1Name, '作者追加版本'), category: '办公提效', version: '1.1.0' } })
+    const a1AfterSelf = a1SelfAppend.ok ? await api('GET', `/api/skills/${a1SkillId}`, { token: admin }) : { data: {} }
+    check('A1：作者本人可追加版本（正路不回归）', a1SelfAppend.ok && a1AfterSelf.data.currentVersion === '1.1.0' && a1AfterSelf.data.authorId === author.id, JSON.stringify(a1SelfAppend.error))
+    const a1AdminAppend = await api('POST', '/api/skills', { token: admin, body: { name: a1Name, summary: 'A1 探针', content: skillText(a1Name, '管理员代为追加'), category: '办公提效', version: '1.2.0' } })
+    const a1AfterAdmin = a1AdminAppend.ok ? await api('GET', `/api/skills/${a1SkillId}`, { token: admin }) : { data: {} }
+    check('A1：管理员可代为追加版本（归属仍为原作者）', a1AdminAppend.ok && a1AfterAdmin.data.currentVersion === '1.2.0' && a1AfterAdmin.data.authorId === author.id, JSON.stringify(a1AdminAppend.error))
+
+    // -- A2：提交人身份一律取令牌（REST 与工具面都不接受自报） ----------------
+    const a2RestName = 'A类署名防伪造探针'
+    const a2Rest = await api('POST', '/api/skills', { token: hijacker.token, body: { name: a2RestName, summary: 'A2 探针', content: skillText(a2RestName, 'REST 自报署名'), category: '办公提效', authorId: author.id, authorName: '冒名甲作者', orgId: aOther.id } })
+    check('A2：REST 提交中自报的 authorId / authorName / orgId 被忽略（落库恒等于令牌身份）',
+      a2Rest.ok && a2Rest.data.id && (await api('GET', `/api/skills/${a2Rest.data.id}`, { token: admin })).data.authorName === '乙攻击者'
+      && (await api('GET', `/api/skills/${a2Rest.data.id}`, { token: hijacker.token })).data.orgId === aChild.id,
+      JSON.stringify(a2Rest.error))
+    const a2ToolName = 'A类工具署名防伪造探针'
+    const a2Tool = await api('POST', '/api/tools/execute', { token: hijacker.token, body: { name: 'skill_submit', args: { name: a2ToolName, content: skillText(a2ToolName, '工具面自报署名'), category: '办公提效', authorId: author.id, authorName: '冒名甲作者', orgId: aOther.id } } })
+    const a2ToolRecord = a2Tool.data?.value?.id ? await api('GET', `/api/skills/${a2Tool.data.value.id}`, { token: admin }) : { data: {} }
+    check('A2：工具面 skill_submit 忽略调用方自报身份（作者恒等于令牌身份）',
+      a2Tool.ok && a2Tool.data.isError === false && a2ToolRecord.data.authorId === hijacker.id && a2ToolRecord.data.authorName === '乙攻击者' && a2ToolRecord.data.orgId === aChild.id,
+      JSON.stringify(a2Tool.error ?? a2Tool.data?.error ?? { author: a2ToolRecord.data?.authorName }))
+    const a2Machine = (await api('POST', '/api/authn/principals', { token: admin, body: { name: 'a2-no-org', refType: 'external', scopes: ['console.login', 'skill.submit'] } })).data
+    const a2MachineToken = (await api('POST', '/api/auth/client-credentials', { body: { clientId: a2Machine.clientId, clientSecret: a2Machine.clientSecret } })).data.token
+    const a2NoOrg = await api('POST', '/api/tools/execute', { token: a2MachineToken, body: { name: 'skill_submit', args: { name: 'A类无归属组织探针', content: skillText('A类无归属组织探针', '无归属机器主体'), orgId: aChild.id } } })
+    check('A2：解析不出归属组织的机器主体提交被拒（fail-closed，不再回落 org_unknown）',
+      a2NoOrg.ok && a2NoOrg.data.isError === true && /归属组织/.test(JSON.stringify(a2NoOrg.data?.error ?? a2NoOrg.data?.content ?? '')), clip(a2NoOrg.data, 240))
+
+    // -- A3：可见性裁决覆盖所有出口 ----------------------------------------
+    const publishSkill = async (name, patch) => {
+      const submitted = await api('POST', '/api/skills', { token: author.token, body: { name, summary: `${name} 简介`, content: skillText(name, '可见性探针'), category: '办公提效' } })
+      const id = submitted.data?.id
+      if (!id) return { id, ok: false, error: submitted.error }
+      if (patch) await api('PATCH', `/api/skills/${id}`, { token: author.token, body: patch })
+      await api('POST', `/api/skills/${id}/approve`, { token: admin, body: { decision: 'approve', level: 'domain', opinion: 'A3 探针上架' } })
+      const published = await api('POST', `/api/skills/${id}/publish`, { token: admin, body: {} })
+      return { id, ok: published.ok && published.data.status === 'published', visibility: published.data?.visibility, targetOrgs: published.data?.targetOrgs }
+    }
+    const sParent = await publishSkill('A类上级部门共享技能', { visibility: 'orgs', targetOrgs: [aParent.id] })
+    const sChild = await publishSkill('A类下级部门限定技能', { visibility: 'orgs', targetOrgs: [aChild.id] })
+    const sGroups = await publishSkill('A类用户组限定技能', { visibility: 'groups' })
+    check('A3：三个受限探针 Skill 上架（orgs→上级部门 / orgs→下级部门 / groups）', sParent.ok && sChild.ok && sGroups.ok, clip([sParent, sChild, sGroups], 300))
+    const marketIds = async (token) => ((await api('GET', '/api/skills', { token })).data.skills ?? []).map((s) => s.id)
+    const hijackerIds = await marketIds(hijacker.token)
+    check('A3：向下共享——上级部门指定的 Skill 对下级部门成员可见（祖先链匹配）', hijackerIds.includes(sParent.id), `hijacker∈aChild, target=${JSON.stringify(sParent.targetOrgs)}`)
+    const parentIds = await marketIds(parentUser.token)
+    check('A3：向上不可见——下级部门限定的 Skill 对上级部门成员不可见（上级默认看不到下级）', !parentIds.includes(sChild.id) && parentIds.includes(sParent.id), JSON.stringify({ parent: parentUser.id }))
+    check('A3：groups 可见性 fail-closed——非作者非管理面不可见（REST 列表）', !hijackerIds.includes(sGroups.id) && !parentIds.includes(sGroups.id))
+    const outsiderIds = await marketIds(outsider.token)
+    const readerIds = await marketIds(reader.token)
+    check('A3：无关组织（开发者与普通成员）看不到任何受限项', ![sParent.id, sChild.id, sGroups.id].some((id) => outsiderIds.includes(id) || readerIds.includes(id)))
+    const authorIds = await marketIds(author.token)
+    const adminIds = await marketIds(admin)
+    check('A3：作者本人与管理面全量可见（正路不回归）', [sParent.id, sChild.id, sGroups.id].every((id) => authorIds.includes(id) && adminIds.includes(id)))
+    // 在途项：A1 探针此刻是待审批（作者追加的 1.2.0），对同部门非作者不可见
+    check('A3：在途项（待审批）仅作者与管理面可见', !hijackerIds.includes(a1SkillId) && authorIds.includes(a1SkillId) && adminIds.includes(a1SkillId))
+    // 不可见按不存在处理：详情 / 下载 / 包 / 评分 / 安装
+    const notFound = (res) => !res.ok && res.status !== 403 && /Skill 不存在/.test(res.error?.message ?? '')
+    const xDetail = await api('GET', `/api/skills/${sChild.id}`, { token: outsider.token })
+    const xDownload = await api('POST', `/api/skills/${sChild.id}/download`, { token: outsider.token, body: {} })
+    const xPackage = await api('GET', `/api/skills/${sChild.id}/package`, { token: outsider.token })
+    const xRate = await api('POST', `/api/skills/${sChild.id}/rate`, { token: outsider.token, body: { stars: 5 } })
+    const xInstall = await api('POST', `/api/skills/${sChild.id}/install`, { token: outsider.token, body: { agentId: 'agt_probe_missing' } })
+    check('A3：不可见 Skill 的详情 / 下载 / 包 / 评分 / 安装一律按不存在处理（不泄露存在性）',
+      notFound(xDetail) && notFound(xDownload) && (xPackage.status === 400 || xPackage.status === 404) && notFound(xRate) && notFound(xInstall),
+      clip({ detail: xDetail.error, download: xDownload.error, pkg: xPackage.status, rate: xRate.error, install: xInstall.error }, 360))
+    const xRateAdmin = await api('GET', `/api/skills/${sChild.id}`, { token: admin })
+    check('A3：被拒的评分未落库（管理员视角评分人数为 0）', xRateAdmin.ok && xRateAdmin.data.stats.ratingCount === 0, JSON.stringify(xRateAdmin.data?.stats))
+    // 工具面 skill_search：受限项不外泄
+    const searchAs = async (token) => (await api('POST', '/api/tools/execute', { token, body: { name: 'skill_search', args: {} } })).data?.value?.skills?.map((s) => s.id) ?? []
+    const searchOutsider = await searchAs(outsider.token)
+    const searchParent = await searchAs(parentUser.token)
+    const searchHijacker = await searchAs(hijacker.token)
+    check('A3：工具面 skill_search 与 REST 同口径（外人不见受限项；上级不见下级限定项；下级见上级共享项）',
+      ![sParent.id, sChild.id, sGroups.id].some((id) => searchOutsider.includes(id)) && !searchParent.includes(sChild.id) && searchHijacker.includes(sParent.id),
+      JSON.stringify({ outsider: searchOutsider.length, parent: searchParent.includes(sChild.id), hijacker: searchHijacker.includes(sParent.id) }))
+    const searchReader = await api('POST', '/api/tools/execute', { token: reader.token, body: { name: 'skill_search', args: {} } })
+    check('A3：普通成员（仅 skill.read）可执行 skill_search 且结果不含受限项', searchReader.ok && searchReader.data.isError === false && ![sParent.id, sChild.id, sGroups.id].some((id) => (searchReader.data.value.skills ?? []).some((s) => s.id === id)))
+    // 门户（匿名清单 + 登录取包）：只公开 visibility=all
+    const portalFeed = jsonBody(await rawReq('GET', '/api/portal/skills'))
+    const portalIds = (portalFeed.data ?? []).map((item) => item.id)
+    check('A3：门户清单只公开 visibility=all 的已上架 Skill（orgs / groups 项不出现）', ![sParent.id, sChild.id, sGroups.id].some((id) => portalIds.includes(id)), `portal=${portalIds.length}`)
+    const portalPkg = await rawReq('GET', `/api/portal/skills/${sChild.id}/download`, { headers: { authorization: `Bearer ${admin}` } })
+    check('A3：门户取包对受限 Skill 按不存在处理（登录后仍 404）', portalPkg.status === 404 && jsonBody(portalPkg).code === 40400, JSON.stringify({ status: portalPkg.status }))
+    // 面板：groups 项此前对所有人放行；现与统一裁决同口径（orgs 的面板口径由 J1 契约用例覆盖）
+    const panelSkills = await api('GET', '/api/panel/mfg/skills', { token: admin })
+    check('A3：面板技能清单不再放行 groups 可见性项', panelSkills.ok && !(panelSkills.data.skills ?? []).some((item) => item.id === sGroups.id), JSON.stringify(panelSkills.error))
+
+    // -- A4：Agent 域越权面 -----------------------------------------------
+    const victimRes = await api('POST', '/api/agents', { token: author.token, body: { name: 'A类受害员工', attrs: { description: 'A4 越权探针', model: 'deepseek-chat', riskLevel: 'low', dataClass: 'internal', entryUrl: 'https://a4.example.com/chat' } } })
+    const victim = victimRes.data?.agent
+    const victimCred = victimRes.data?.credential
+    check('A4：受害 Agent 注册（owner=作者，归属下级部门）', Boolean(victim?.id) && Boolean(victimCred?.clientId), JSON.stringify(victimRes.error))
+    const victimId = victim.id
+    const bindDenied = await api('POST', `/api/agents/${victimId}/bindings`, { token: hijacker.token, body: { userId: outsider.id } })
+    check('A4：非负责人对他人 Agent 绑定用户被拒 403 并回显裁决编号（绑定是接管级操作）',
+      bindDenied.status === 403 && /^pd_/.test(bindDenied.error?.decisionId ?? '') && (bindDenied.error?.decisionReasons ?? []).includes('relation=org_member'),
+      JSON.stringify(bindDenied.error))
+    const unbindDenied = await api('DELETE', `/api/agents/${victimId}/bindings/${outsider.id}`, { token: hijacker.token })
+    check('A4：非负责人对他人 Agent 解绑被拒 403', unbindDenied.status === 403, JSON.stringify(unbindDenied.error))
+    const patchDenied = await api('PATCH', `/api/agents/${victimId}`, { token: hijacker.token, body: { name: '被改名' } })
+    check('A4：同部门非负责人改写他人 Agent 资料被拒 403（既有守卫经服务层不回归）', patchDenied.status === 403, JSON.stringify(patchDenied.error))
+    // 工具级拒绝：REST 包装仍 200，拒绝体现在 data.isError 与 error.message
+    const toolDenied = (res) => res.status === 200 && res.data?.isError === true && /负责人|归属关系/.test(JSON.stringify(res.data?.error ?? res.data?.content ?? ''))
+    const tMetrics = await api('POST', '/api/tools/execute', { token: hijacker.token, body: { name: 'agent_metrics_report', args: { agentId: victimId, dau: 1 } } })
+    const tBind = await api('POST', '/api/tools/execute', { token: hijacker.token, body: { name: 'agent_bind_user', args: { agentId: victimId, userId: outsider.id } } })
+    const tTransition = await api('POST', '/api/tools/execute', { token: hijacker.token, body: { name: 'agent_transition', args: { agentId: victimId, action: 'submit_trial' } } })
+    check('A4：工具面 agent_metrics_report / agent_bind_user 对他人 Agent 被关系裁决拒绝',
+      toolDenied(tMetrics) && toolDenied(tBind), clip([tMetrics.data?.error, tBind.data?.error], 300))
+    check('A4：工具面 agent_transition 对无审批权限的开发者在权限层即被拒（403，纵深防御）',
+      tTransition.status === 403 && /agent\.approve/.test(tTransition.error?.message ?? ''), clip(tTransition.error))
+    const victimAfterTools = await api('GET', `/api/agents/${victimId}`, { token: admin })
+    check('A4：被拒的工具调用未产生副作用（状态仍为 draft、无绑定、无提报）',
+      victimAfterTools.ok && victimAfterTools.data.status === 'draft' && victimAfterTools.data.boundUsers.length === 0 && victimAfterTools.data.metrics.calls === 0,
+      JSON.stringify({ status: victimAfterTools.data?.status, bound: victimAfterTools.data?.boundUsers?.length }))
+    const victimCc = await api('POST', '/api/auth/client-credentials', { body: { clientId: victimCred.clientId, clientSecret: victimCred.clientSecret } })
+    // Agent 机器凭证默认 scopes 不含 console.login（走不了 REST 工具桥，既有口径）：经 /mcp tools/call 自报
+    const mcpCall = async (token, name, args) => {
+      const raw = await rawReq('POST', '/mcp', {
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 91, method: 'tools/call', params: { name, arguments: args } }),
+      })
+      const result = jsonBody(raw).result
+      let value
+      try { value = JSON.parse(result?.content?.[0]?.text ?? '') } catch { value = undefined }
+      return { status: raw.status, isError: result?.isError === true, value }
+    }
+    const selfMetrics = await mcpCall(victimCc.data.token, 'agent_metrics_report', { agentId: victimId, dau: 7 })
+    const ownerBind = await api('POST', `/api/agents/${victimId}/bindings`, { token: author.token, body: { userId: hijacker.id } })
+    const adminBind = await api('POST', `/api/agents/${victimId}/bindings`, { token: admin, body: { userId: outsider.id } })
+    check('A4：Agent 本体凭证自报指标、负责人绑定用户、管理员绑定用户照常放行（正路不回归）',
+      selfMetrics.status === 200 && !selfMetrics.isError && selfMetrics.value?.metrics?.dau === 7 && ownerBind.ok && adminBind.ok,
+      clip({ self: selfMetrics, owner: ownerBind.error, admin: adminBind.error }, 300))
+    // 点名调用：受害 Agent 上线后，无关组织的 Agent 凭证点名 → 目标级裁决拒绝
+    // online 流转要求 agent.approve（开发者无此权限，既有口径）：由资源管理员发起，经审批后生效
+    const onlineReq = await api('POST', `/api/agents/${victimId}/transition`, { token: ops, body: { action: 'online' } })
+    const onlineDecide = onlineReq.ok ? await api('POST', `/api/approvals/${onlineReq.data.approval.id}/decide`, { token: approver, body: { decision: 'approve', opinion: 'A4 探针上线', confirmed: true } }) : { ok: false }
+    const victimOnline = (await api('GET', `/api/agents/${victimId}`, { token: admin })).data?.status
+    check('A4：受害 Agent 经审批上线（A2A 调用权探针前提）', onlineDecide.ok && victimOnline === 'online', JSON.stringify({ req: onlineReq.error, decide: onlineDecide.error, status: victimOnline }))
+    const attackerRes = await api('POST', '/api/agents', { token: outsider.token, body: { name: 'A类攻击员工', attrs: { description: 'A4 无关组织的调用方', model: 'deepseek-chat', riskLevel: 'low' } } })
+    const attackerCc = await api('POST', '/api/auth/client-credentials', { body: { clientId: attackerRes.data.credential.clientId, clientSecret: attackerRes.data.credential.clientSecret } })
+    const invokeDenied = await api('POST', `/api/agents/${victimId}/a2a/invoke`, { token: attackerCc.data.token, body: { message: '越权点名调用' } })
+    check('A4：无关组织的 Agent 凭证点名调用他人 Agent 被拒 403 + decisionId / decisionReasons',
+      invokeDenied.status === 403 && /^pd_/.test(invokeDenied.error?.decisionId ?? '') && (invokeDenied.error?.decisionReasons ?? [])[0] === 'relation=none',
+      JSON.stringify(invokeDenied.error))
+    // 路径含中文 slug：走 fetch（自动编码路径），与协作面既有 rpc 同款
+    const a2aRpc = async (path, token, body) => {
+      const resp = await fetch(`${BASE}${path}`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` }, body: JSON.stringify({ jsonrpc: '2.0', id: 1, ...body }) })
+      const payload = await resp.json().catch(() => ({}))
+      const inner = payload.data && payload.data.jsonrpc ? payload.data : payload
+      return { status: resp.status, result: inner.result, error: inner.error ?? (payload.ok === false ? payload.error : undefined), raw: payload }
+    }
+    const v2Denied = await a2aRpc(`/api/agents/${victim.slug}/a2a`, attackerCc.data.token, { method: 'message/send', params: { message: '越权派活', metadata: { dataClass: 'internal' } } })
+    check('A4：A2A v2 协作端点同样受目标级裁决约束（CALLER_NOT_AUTHORIZED + decisionId 回显）',
+      v2Denied.error?.code === -32002 && v2Denied.error?.data?.code === 'CALLER_NOT_AUTHORIZED' && /^pd_/.test(v2Denied.error?.data?.decisionId ?? ''),
+      clip(v2Denied.error, 300))
+    const a4Audit = (await api('GET', '/api/audit/logs?type=authz&q=' + encodeURIComponent(`agent.invoke(owner:${victimId})`) + '&limit=20', { token: admin })).data?.items ?? []
+    check('A4：被拒的点名调用留痕（audit.authz.denied，point 指向被调 Agent）', a4Audit.length >= 2, clip(a4Audit.slice(0, 2), 240))
+    const manageAudit = (await api('GET', '/api/audit/logs?type=authz&q=' + encodeURIComponent(`agent.manage(owner:${victimId})`) + '&limit=50', { token: admin })).data?.items ?? []
+    check('A4：被拒的管理操作留痕（绑定 / 解绑 / 指标 / 流转，point 指向目标 Agent）', manageAudit.length >= 5, `count=${manageAudit.length}`)
+    const siblingRes = await api('POST', '/api/agents', { token: hijacker.token, body: { name: 'A类同部门员工', attrs: { description: 'A4 同部门调用方', model: 'deepseek-chat', riskLevel: 'low' } } })
+    const siblingCc = await api('POST', '/api/auth/client-credentials', { body: { clientId: siblingRes.data.credential.clientId, clientSecret: siblingRes.data.credential.clientSecret } })
+    const invokeSibling = await api('POST', `/api/agents/${victimId}/a2a/invoke`, { token: siblingCc.data.token, body: { message: '同部门协作' } })
+    const invokeAdmin = await api('POST', `/api/agents/${victimId}/a2a/invoke`, { token: admin, body: { message: '管理员点名' } })
+    check('A4：同部门 Agent 凭证与管理员点名调用不被关系裁决拦截（org_member / admin 正路）',
+      invokeSibling.status !== 403 && invokeAdmin.status !== 403, clip({ sibling: invokeSibling.error, admin: invokeAdmin.error }, 240))
+    const extPrincipal = (await api('POST', '/api/authn/principals', { token: admin, body: { name: 'a4-external', refType: 'external', scopes: ['agent.a2a.invoke', 'agent.read'] } })).data
+    const extCc = await api('POST', '/api/auth/client-credentials', { body: { clientId: extPrincipal.clientId, clientSecret: extPrincipal.clientSecret } })
+    const extInvoke = await api('POST', `/api/agents/${victimId}/a2a/invoke`, { token: extCc.data.token, body: { message: '外部运行时点名' } })
+    check('A4：显式授权的外部运行时凭证（refType=external）按被授权者放行，不被误伤', extInvoke.status !== 403, JSON.stringify(extInvoke.error))
+
+    // -- A5：个人接入令牌两处加固 -----------------------------------------
+    const a5Machine = (await api('POST', '/api/authn/principals', { token: admin, body: { name: 'a5-console-machine', refType: 'external', scopes: ['console.login'] } })).data
+    const a5MachineToken = (await api('POST', '/api/auth/client-credentials', { body: { clientId: a5Machine.clientId, clientSecret: a5Machine.clientSecret } })).data.token
+    const a5SelfIssue = await api('POST', '/api/authn/mcp-tokens', { token: a5MachineToken, body: { label: '机器主体越权签发' } })
+    check('A5：机器主体签发个人接入令牌被拒 403（不能绕开 client-credentials 的短时口径）', a5SelfIssue.status === 403, JSON.stringify(a5SelfIssue.error))
+    const a5Pat = await api('POST', '/api/authn/mcp-tokens', { token: hijacker.token, body: { label: 'A5 探针' } })
+    const a5SessionJti = JSON.parse(Buffer.from(hijacker.token.split('.')[1], 'base64url').toString('utf8')).jti
+    const a5DelSession = await api('DELETE', `/api/authn/mcp-tokens/${a5SessionJti}`, { token: hijacker.token })
+    const a5SessionAlive = await api('GET', '/api/auth/me', { token: hijacker.token })
+    check('A5：个人接入令牌端点不能吊销会话令牌（404，且原会话仍有效）', a5Pat.ok && a5DelSession.status === 404 && a5SessionAlive.ok, JSON.stringify({ pat: a5Pat.error, del: a5DelSession.error, alive: a5SessionAlive.ok }))
+    const a5OtherPat = await api('POST', '/api/authn/mcp-tokens', { token: author.token, body: { label: 'A5 他人令牌' } })
+    const a5DelOther = await api('DELETE', `/api/authn/mcp-tokens/${a5OtherPat.data?.jti}`, { token: hijacker.token })
+    check('A5：不能吊销他人的个人接入令牌（按不存在处理）', a5OtherPat.ok && a5DelOther.status === 404, JSON.stringify(a5DelOther.error))
+    const a5DelOwn = await api('DELETE', `/api/authn/mcp-tokens/${a5Pat.data?.jti}`, { token: hijacker.token })
+    check('A5：员工可吊销自己的个人接入令牌（正路不回归）', a5DelOwn.ok, JSON.stringify(a5DelOwn.error))
+
+    // -- D1：Agent 列表「负责人」列 ---------------------------------------
+    const d1List = (await api('GET', '/api/agents', { token: admin })).data.agents ?? []
+    const d1Victim = d1List.find((item) => item.id === victimId)
+    check('D1：Agent 列表的负责人显示名有值（存量未持久化 ownerName 时按 ownerId 反查）', d1Victim?.attrs?.ownerName === '甲作者', JSON.stringify(d1Victim?.attrs?.ownerName))
+    const d1Detail = await api('GET', `/api/agents/${victimId}`, { token: admin })
+    const d1Tool = await api('POST', '/api/tools/execute', { token: admin, body: { name: 'agent_list', args: {} } })
+    check('D1：Agent 详情与 agent_list 工具的负责人字段同样有值', d1Detail.ok && d1Detail.data.attrs.ownerName === '甲作者' && d1Tool.ok && d1Tool.data.value.agents.find((item) => item.id === victimId)?.owner === '甲作者',
+      JSON.stringify({ detail: d1Detail.data?.attrs?.ownerName, tool: d1Tool.data?.value?.agents?.find((item) => item.id === victimId)?.owner }))
+    check('D1：全部 Agent 的负责人显示名均已解析（列表无空值）', d1List.length > 0 && d1List.every((item) => typeof item.attrs.ownerName === 'string' && item.attrs.ownerName !== ''), JSON.stringify(d1List.filter((item) => !item.attrs.ownerName).map((item) => item.slug)))
+
+    // 夹具收尾：受害 Agent 经审批下线（与既有探针 Agent 的收尾同口径），不留在在线清单里
+    const aOfflineReq = await api('POST', `/api/agents/${victimId}/transition`, { token: admin, body: { action: 'offline', note: 'A 类回归收尾' } })
+    if (aOfflineReq.ok) await api('POST', `/api/approvals/${aOfflineReq.data.approval.id}/decide`, { token: approver, body: { decision: 'approve', opinion: 'A 类回归收尾', confirmed: true } })
+  }
   section('Agent ↔ SSO 打通（OIDC-agent 关联，dev-plan-agent-host-unification M2）')
   const oidcAgentCreate = await api('POST', '/api/agents', { token: ops, body: { name: 'SSO 自测机器人', attrs: { description: 'OIDC-agent 关联自测', model: 'deepseek-chat', riskLevel: 'low', avatar: '🔑' } } })
   check('注册 SSO 自测 Agent（owner=资源管理员）', oidcAgentCreate.ok, JSON.stringify(oidcAgentCreate.error))
@@ -5480,6 +5737,10 @@ try {
       `缺失/不符：${JSON.stringify(missingPerm)}；未声明：${JSON.stringify(mcpToolList.filter((t) => !t.annotations?.['x-permission']).map((t) => t.name))}`)
     check('组2：注解不变量——凡携带 annotations 的工具其 x-permission 必为非空字符串',
       mcpToolList.every((t) => t.annotations === undefined || (typeof t.annotations['x-permission'] === 'string' && t.annotations['x-permission'].length > 0)))
+    // A2（2026-12-01）：skill_submit 的提交人与归属组织一律取令牌身份——schema 不得再向模型暴露自报参数
+    const submitSchema = mcpToolList.find((t) => t.name === 'skill_submit')?.inputSchema?.properties ?? {}
+    check('A2：skill_submit 工具 schema 不含 authorId / authorName / orgId（身份不可由调用方自报）',
+      !['authorId', 'authorName', 'orgId'].some((key) => key in submitSchema), JSON.stringify(Object.keys(submitSchema)))
     // 主控：connect 5 个本地工具（client 形态，host 形态不在册）补 permission:'console.login'——静态源断言
     const connectSrc = readFileSync(join(process.cwd(), 'packages', 'plugin-connect', 'src', 'index.ts'), 'utf8')
     const clientTools = ['connect_status', 'connect_setup', 'connect_login', 'connect_test', 'connect_reset']
@@ -7402,6 +7663,14 @@ try {
     const adminUser = mountCtx.iam.users().findOne((u) => u.username === 'admin')
     check('基线初始化（挂载形态最小树）产出 admin', Boolean(adminUser))
     const entryIssue = mountCtx.entryTickets.issue({ refType: 'agent', refId: 'agt_mount_test', userId: adminUser.id, userName: '平台管理员' })
+    // A6（2026-12-01）：票据落库只存 sha256——明文此前直接作主键，存储或备份泄露即可兑成登录会话
+    const entryRecords = mountCtx.entryTickets.tickets().all()
+    const entryStored = entryRecords.find((record) => record.refId === 'agt_mount_test')
+    check('A6：入场票据落库只存明文的 sha256（记录主键不含 etk_ 明文）',
+      Boolean(entryStored) && entryStored.id === createHash('sha256').update(entryIssue.ticket).digest('hex') && !entryStored.id.startsWith('etk_')
+      && !JSON.stringify(entryRecords).includes(entryIssue.ticket),
+      JSON.stringify({ id: entryStored?.id?.slice(0, 16), len: entryStored?.id?.length }))
+    check('A6：明文票据仍可正常兑换（哈希检索不破坏兑换链路）', mountCtx.entryTickets.tickets().get(entryStored.id)?.consumedAt === undefined)
     const entryRes = await fetch(`${simOrigin}/auth/entry?entry_ticket=${encodeURIComponent(entryIssue.ticket)}`, { redirect: 'manual' })
     const setCookie = entryRes.headers.get('set-cookie') ?? ''
     check('/auth/entry 兑换 → 302 / + Set-Cookie rq_sid（HttpOnly/SameSite=Lax）',
@@ -8860,7 +9129,8 @@ try {
       && i18n.resolveRequestLocale({ acceptLanguage: 'fr-CA,fr;q=0.9' }) === 'fr-FR'
       && i18n.resolveRequestLocale({ cookie: 'fr' }) === 'fr-FR')
     // 词典齐套：全部 locale 目录 JSON 可解析 + en 与 ja/fr 键集逐对一致
-    const localeRoot = new URL('../packages/platform-i18n/locales/', import.meta.url).pathname
+    // 文件路径须用 fileURLToPath：URL.pathname 在 Windows 下是 /D:/… 且中文被百分号编码，目录恒不存在
+    const localeRoot = fileURLToPath(new URL('../packages/platform-i18n/locales/', import.meta.url))
     const dictParityFails = []
     let dictPairs = 0
     // 面板 SPA 词典层已随 2026-10-29 架构统一摘除（IAW 工作台为中文直出 SPA，无 locales 目录）
@@ -9778,6 +10048,7 @@ try {
   // 主实例全程跑默认 json 后端；本节单独验证 sqlite 后端：与 json 的契约对拍、
   // 引擎级唯一索引、JSON 回填幂等、后端开关环境变量、平台级 kill -9 零丢失。
   section('存储 SQLite 后端契约（ADR-0001）')
+  // 本段多处 rm 临时目录：Windows 不允许删除打开中的 SQLite 文件（EBUSY），清理失败不中止自测（目录在 DATA_DIR 旁，下次运行开头会清）
   {
     const storageJsonDir = `${DATA_DIR}-storage-json`
     const storageSqliteDir = `${DATA_DIR}-storage-sqlite`
@@ -9787,7 +10058,7 @@ try {
     // ---- 1. 双后端同序列对拍：Collection<T> 契约一致性（插件零感知的硬保证）----
     const runContract = async (backend) => {
       const dir = backend === 'json' ? storageJsonDir : storageSqliteDir
-      await rm(dir, { recursive: true, force: true })
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
       const svc = new platformCore.StorageService(new Context(), { dataDir: dir, backend })
       const col = svc.collection('ct:items')
       const out = { events: [] }
@@ -9825,7 +10096,7 @@ try {
 
     // ---- 2. sqlite 引擎级唯一索引（「一人一号」红线的执行方式：非应用层扫描）----
     const engineDir = `${DATA_DIR}-storage-engine`
-    await rm(engineDir, { recursive: true, force: true })
+    await rm(engineDir, { recursive: true, force: true }).catch(() => {})
     {
       const svc = new platformCore.StorageService(new Context(), { dataDir: engineDir, backend: 'sqlite' })
       const col = svc.collection('ct:uniq')
@@ -9848,7 +10119,7 @@ try {
     // ---- 3. JSON → SQLite 首启自动回填（幂等 + DB 为准 + JSON 保留为回滚源）----
     {
       const dir = `${DATA_DIR}-storage-backfill`
-      await rm(dir, { recursive: true, force: true })
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
       await mkdir(dir, { recursive: true })
       const legacy = [
         { id: 'l1', name: '旧一', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' },
@@ -9863,13 +10134,13 @@ try {
       await svc2.restoreAll()
       check('二次启动：DB 为准（修改后记录不被旧 JSON 回灌）', svc2.collection('ct:legacy').get('l1').name === 'DB新值' && svc2.collection('ct:legacy').count() === 2)
       check('回滚源保留：JSON 文件内容未被删除或改写', JSON.parse(readFileSync(join(dir, 'ct~legacy.json'), 'utf8'))[0].name === '旧一')
-      await rm(dir, { recursive: true, force: true })
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
     }
 
     // ---- 4. 后端开关与环境变量（默认 json 向后兼容）----
     {
       const dir = `${DATA_DIR}-storage-env`
-      await rm(dir, { recursive: true, force: true })
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
       process.env.PLATFORM_STORAGE = 'sqlite'
       process.env.PLATFORM_STORAGE_JSON_KEEP = 'ct:keep*'
       const svc = new platformCore.StorageService(new Context(), { dataDir: dir })
@@ -9881,7 +10152,7 @@ try {
       check('默认（未设置）：backend=json 向后兼容', new platformCore.StorageService(new Context(), { dataDir: dir }).backend === 'json')
       if (priorStorage === undefined) delete process.env.PLATFORM_STORAGE; else process.env.PLATFORM_STORAGE = priorStorage
       if (priorKeep === undefined) delete process.env.PLATFORM_STORAGE_JSON_KEEP; else process.env.PLATFORM_STORAGE_JSON_KEEP = priorKeep
-      await rm(dir, { recursive: true, force: true })
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
     }
 
     // ---- 5. 平台级 kill -9 零丢失（隔离子实例 · PLATFORM_STORAGE=sqlite）----
@@ -9889,7 +10160,7 @@ try {
       const dir = `${DATA_DIR}-storage-platform`
       const port = (await freePort()) ?? 7322
       const base = `http://127.0.0.1:${port}`
-      await rm(dir, { recursive: true, force: true })
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
       await mkdir(dir, { recursive: true })
       // 预置遗留 JSON 集合：同时验证「回填 → 插件读取 → REST API」全链路
       writeFileSync(join(dir, 'iam~roles.json'), JSON.stringify([
@@ -9942,7 +10213,7 @@ try {
     // ---- 6. 默认 JSON 豁免名单（QA W4 缺口①：ADR-0001 §五第 3 批在 sqlite 后端下默认生效）----
     {
       const dir = `${DATA_DIR}-storage-keep-default`
-      await rm(dir, { recursive: true, force: true })
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
       const priorKeepLocal = process.env.PLATFORM_STORAGE_JSON_KEEP
       try {
         delete process.env.PLATFORM_STORAGE_JSON_KEEP
@@ -9967,7 +10238,7 @@ try {
       } finally {
         if (priorKeepLocal === undefined) delete process.env.PLATFORM_STORAGE_JSON_KEEP; else process.env.PLATFORM_STORAGE_JSON_KEEP = priorKeepLocal
       }
-      await rm(dir, { recursive: true, force: true })
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
     }
 
     // ---- 7. sqlite 后端 iam「一人一号」攻击演练（QA W4 缺口③）----
@@ -9976,7 +10247,7 @@ try {
     // 故本子块以 try/finally 自持环境变量恢复，不动既有 priorStorage/priorKeep 机制。
     {
       const dir = `${DATA_DIR}-storage-iam-attack`
-      await rm(dir, { recursive: true, force: true })
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
       const priorStorageLocal = process.env.PLATFORM_STORAGE
       try {
         process.env.PLATFORM_STORAGE = 'sqlite'
@@ -10041,12 +10312,12 @@ try {
       } finally {
         if (priorStorageLocal === undefined) delete process.env.PLATFORM_STORAGE; else process.env.PLATFORM_STORAGE = priorStorageLocal
       }
-      await rm(dir, { recursive: true, force: true })
+      await rm(dir, { recursive: true, force: true }).catch(() => {})
     }
 
-    await rm(storageJsonDir, { recursive: true, force: true })
-    await rm(storageSqliteDir, { recursive: true, force: true })
-    await rm(engineDir, { recursive: true, force: true })
+    await rm(storageJsonDir, { recursive: true, force: true }).catch(() => {})
+    await rm(storageSqliteDir, { recursive: true, force: true }).catch(() => {})
+    await rm(engineDir, { recursive: true, force: true }).catch(() => {})
   }
 
 } finally {

@@ -1225,6 +1225,25 @@ export class IamService extends Service {
     return result
   }
 
+  /**
+   * 组织祖先链（不含自身，自直接上级到根）：资产「向下共享」口径的判定基础——归属组织落在
+   * 主体所在部门的祖先链上即对该部门成员可用（上级部门默认看不到下级部门资产）。
+   * 组织不存在返回空数组；父链成环（存量脏数据）在重复节点处截断，不会死循环。
+   */
+  orgAncestorIds(orgId: string): string[] {
+    const result: string[] = []
+    const seen = new Set<string>([orgId])
+    let cursor = this.orgs().get(orgId)?.parentId ?? null
+    while (cursor && !seen.has(cursor)) {
+      seen.add(cursor)
+      result.push(cursor)
+      const parent = this.orgs().get(cursor)
+      if (!parent) break
+      cursor = parent.parentId ?? null
+    }
+    return result
+  }
+
   // -- 账号 ---------------------------------------------------------------
 
   /**

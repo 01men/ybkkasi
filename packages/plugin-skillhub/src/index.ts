@@ -94,6 +94,50 @@ export interface SkillDownloadRecord extends RecordBase {
 }
 
 // ---------------------------------------------------------------------------
+// 可见性裁决（A3 单点，2026-12-01）
+// ---------------------------------------------------------------------------
+
+/** 可见性裁决接受的调用方身份形状：CallerInfo（REST）与 ToolPrincipal（工具面）的公共子集。 */
+export interface SkillActor {
+  kind: 'human' | 'machine'
+  principalId: string
+  userId?: string
+  refType?: string
+  refId?: string
+  permissions: string[]
+}
+
+/** 调用者投影：一律由 viewerOf 从令牌身份构造，组织不接受调用方自报。 */
+export interface SkillViewer {
+  /** 调用者主体标识：人类取 userId，机器取 principalId。 */
+  actorId: string
+  /** 调用者可达的组织范围（自身组织 ∪ 兼任 ∪ 祖先链，向下共享口径）；缺席按无组织处理。 */
+  orgScope: string[]
+  /** 管理面：平台超管 / skill.approve / skill.publish 持有者。 */
+  privileged: boolean
+}
+
+/** 可选服务软读：独立宿主与自测迷你装配下服务可能缺席，缺席按「无」处理而不是抛错。 */
+export function softRead<T>(ctx: Context, key: string): T | undefined {
+  try {
+    const reflect = (ctx as { reflect?: { get(name: string, strict?: boolean): unknown } }).reflect
+    if (reflect) return reflect.get(key, false) as T | undefined
+    return (ctx as Record<string, unknown>)[key] as T | undefined
+  } catch {
+    return undefined
+  }
+}
+
+interface IamLike {
+  users(): { get(id: string): { orgId?: string; primaryOrgId?: string } | undefined }
+  orgAncestorIds?(orgId: string): string[]
+}
+
+interface ResourceCoreLike {
+  get(type: string, id: string): { orgId: string } | undefined
+}
+
+// ---------------------------------------------------------------------------
 // 静态扫描器
 // ---------------------------------------------------------------------------
 
@@ -147,6 +191,74 @@ export class SkillHubService extends Service {
     return withLegacyCategories(this.skills().all().map((skill) => skill.category))
   }
 
+  // -- 可见性（A3 单点裁决） ----------------------------------------------
+
+  /** 管理面判定：平台超管 / 审批 / 发布权限持有者对全部 Skill 可见。 */
+  isPrivileged(permissions: string[]): boolean {
+    return permissions.includes('*') || permissions.includes('skill.approve') || permissions.includes('skill.publish')
+  }
+
+  /** 追加版本的管理员口径（与 REST 编辑/重传包一致）：平台超管或 skill.publish 持有者。 */
+  canAppendForOthers(permissions: string[]): boolean {
+    return permissions.includes('*') || permissions.includes('skill.publish')
+  }
+
+  /** 调用者的组织归属：人类取账号主归属与兼任，机器取凭证关联资源的归属组织。 */
+  private orgIdsOf(actor: SkillActor): string[] {
+    const orgIds = new Set<string>()
+    if (actor.kind === 'human' && actor.userId) {
+      const user = softRead<IamLike>(this.ctx, 'iam')?.users().get(actor.userId)
+      for (const orgId of [user?.orgId, user?.primaryOrgId]) if (orgId) orgIds.add(orgId)
+    } else if (actor.refType && actor.refId) {
+      const orgId = softRead<ResourceCoreLike>(this.ctx, 'resourceCore')?.get(actor.refType, actor.refId)?.orgId
+      if (orgId) orgIds.add(orgId)
+    }
+    return [...orgIds]
+  }
+
+  /**
+   * 提交者署名与归属（A2）：authorId / authorName / orgId 一律取令牌解析出的身份，
+   * 工具面 schema 不再暴露这三个参数。解析不出归属组织时返回 undefined，调用方须拒绝（fail-closed）。
+   */
+  resolveAuthor(actor: SkillActor & { name: string }): { authorId: string; authorName: string; orgId: string } | undefined {
+    const orgId = this.orgIdsOf(actor)[0]
+    if (!orgId) return undefined
+    return { authorId: actor.userId ?? actor.principalId, authorName: actor.name, orgId }
+  }
+
+  /**
+   * 调用方身份 → 可见性裁决投影。组织一律由令牌身份反查：人类取账号主归属与兼任组织，
+   * 机器取凭证关联资源的归属组织；再并入各自祖先链（向下共享：Skill 指定的组织落在
+   * 调用者部门的上级链上即对其可用，上级部门默认看不到下级部门指定的 Skill）。
+   */
+  viewerOf(actor: SkillActor): SkillViewer {
+    const iam = softRead<IamLike>(this.ctx, 'iam')
+    const orgScope = new Set<string>()
+    for (const orgId of this.orgIdsOf(actor)) {
+      orgScope.add(orgId)
+      for (const ancestor of iam?.orgAncestorIds?.(orgId) ?? []) orgScope.add(ancestor)
+    }
+    return {
+      actorId: actor.userId ?? actor.principalId,
+      orgScope: [...orgScope],
+      privileged: this.isPrivileged(actor.permissions),
+    }
+  }
+
+  /**
+   * 统一可见性裁决——REST、工具面、面板、门户所有出口共用：
+   *   管理面与作者本人 → 全量（含在途项）；其余仅已上架/已弃用项按 visibility 收敛：
+   *   'all' → 公开；'orgs' → targetOrgs 命中调用者可达组织范围；'groups'（无编辑面与
+   *   目标组字段，存量按 fail-closed）→ 仅作者与管理面。不可见一律按不存在处理。
+   */
+  visibleTo(skill: SkillRecord, viewer: SkillViewer): boolean {
+    if (viewer.privileged || skill.authorId === viewer.actorId) return true
+    if (skill.status !== 'published' && skill.status !== 'deprecated') return false
+    if (skill.visibility === 'all') return true
+    if (skill.visibility === 'orgs') return skill.targetOrgs.some((orgId) => viewer.orgScope.includes(orgId))
+    return false
+  }
+
   // -- 提交与扫描 ---------------------------------------------------------
 
   submit(input: {
@@ -168,6 +280,8 @@ export class SkillHubService extends Service {
     cover?: string
     /** 可选：skill.zip 包内容（base64）。上架时经存储后端（可配 NAS）原样上传。 */
     packageBase64?: string
+    /** 命中已有同名 Skill 时是否以管理员身份追加版本（入口层按令牌持有 * / skill.publish 算出）。 */
+    asAdmin?: boolean
   }): SkillRecord {
     if (!input.name?.trim()) throw new Error(t('Skill 名称不能为空'))
     if (!input.content?.trim()) throw new Error(t('SKILL.md 内容不能为空'))
@@ -185,6 +299,17 @@ export class SkillHubService extends Service {
       ...(input.packageBase64 !== undefined ? { packageBase64: input.packageBase64 } : {}),
     }
     if (existing) {
+      // A1：同名 Skill 追加版本只允许作者本人或管理员。此前任何 skill.submit 持有者都能借同名提交
+      // 改写他人 Skill 的市场信息、把已上架项打回扫描态、让 currentVersion 指向未发布版本。
+      if (existing.authorId !== input.authorId && input.asAdmin !== true) {
+        this.ctx.platformBus.emit('audit.authz.denied', {
+          actorId: input.authorId,
+          actorName: input.authorName,
+          point: `skill.submit(owner:${existing.authorId})`,
+          path: `skill:${existing.id}`,
+        })
+        throw new Error(t('同名 Skill「{name}」已存在，仅作者本人或平台管理员可追加版本', { name: existing.name }))
+      }
       if (existing.versions.some((item) => item.version === version.version)) {
         throw new Error(t('版本 {version} 已存在（版本不可变原则），请递增版本号', { version: version.version }))
       }
@@ -593,14 +718,20 @@ export class SkillHubService extends Service {
   /**
    * 搜索：默认仅已上架/已弃用；includePending 时把在途项（待审批/扫描中）一并呈现
    * （排最前、按更新时间排序，带状态徽标）——让审批人直接在市场里看到待办。
+   * 可见性在服务层收敛（A3）：传 viewer 按统一裁决过滤（作者的在途项可见）；
+   * 不传 viewer 时只返回全员可见项——受限项（orgs/groups）不再因调用方漏传组织而外泄。
    */
-  search(options: { q?: string; category?: string; tag?: string; sort?: 'downloads' | 'rating' | 'updated'; viewerOrgId?: string; includePending?: boolean }): SkillRecord[] {
+  search(options: { q?: string; category?: string; tag?: string; sort?: 'downloads' | 'rating' | 'updated'; viewer?: SkillViewer; includePending?: boolean }): SkillRecord[] {
     let list = this.skills().find((skill) => {
       const inFlight = options.includePending === true && ['pending_approval', 'scanning'].includes(skill.status)
       if (!['published', 'deprecated'].includes(skill.status) && !inFlight) return false
       if (options.category && skill.category !== options.category) return false
       if (options.tag && !skill.tags.includes(options.tag)) return false
-      if (skill.visibility === 'orgs' && options.viewerOrgId && !skill.targetOrgs.includes(options.viewerOrgId)) return false
+      if (options.viewer) {
+        if (!this.visibleTo(skill, options.viewer)) return false
+      } else if (skill.visibility !== 'all') {
+        return false
+      }
       if (options.q) {
         // 关键字覆盖：名称 / 简介 / 描述 / 标签 / 分类 / 作者（市场搜索框口径）
         const haystack = `${skill.name} ${skill.summary} ${skill.description} ${skill.tags.join(' ')} ${skill.category} ${skill.authorName}`.toLowerCase()

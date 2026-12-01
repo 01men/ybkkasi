@@ -679,5 +679,8 @@
   "token 已被吊销（RFC 7009）": "Le token a été révoqué (RFC 7009)",
   "token 与 audience 必填": "token et audience sont obligatoires",
   "url 不是合法地址：{url}": "url n'est pas une adresse valide : {url}",
-  "v{version} 资源包重传（{storage}{size}）": "Retéléversement du paquet de ressources v{version} ({storage}{size})"
+  "v{version} 资源包重传（{storage}{size}）": "Retéléversement du paquet de ressources v{version} ({storage}{size})",
+  "调用方与 Agent「{name}」无归属关系（非负责人 / 绑定用户 / 归属组织成员 / 管理员），已拒绝并留痕": "L'appelant n'a aucun lien avec l'agent « {name} » (ni responsable, ni utilisateur associé, ni membre de son organisation, ni administrateur) ; requête refusée et consignée",
+  "调用方与被调员工无归属关系（非负责人 / 绑定用户 / 归属组织成员 / 管理员），本次协作拒绝并留痕": "L'appelant n'a aucun lien avec l'employé cible (ni responsable, ni utilisateur associé, ni membre de son organisation, ni administrateur) ; collaboration refusée et consignée",
+  "个人接入令牌仅限员工本人签发，机器凭证请使用 client-credentials 短时令牌": "Les jetons d'accès personnels ne peuvent être émis que par l'employé lui-même ; les identifiants machine doivent utiliser des jetons client-credentials de courte durée"
 }

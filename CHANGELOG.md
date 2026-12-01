@@ -2,7 +2,55 @@
 
 ## [Unreleased]
 
-（本节为空：自 v1.6.0 起的新变更在此累积）
+### 安全加固：Skill 市场与 Agent 域的越权面收口（2026-12-01）
+
+逐项来自全仓代码审查，每条都配了 selftest 回归断言（本轮新增 51 条，全量 1874 条）。
+
+- **同名 Skill 不能再覆盖他人资产**：`POST /api/skills` 与 `skill_submit` 命中已有同名 Skill 时，
+  仅作者本人或管理员（`*` / `skill.publish`）可追加版本。此前任何 `skill.submit` 持有者（developer
+  角色默认持有）都能借同名提交改写他人 Skill 的简介与描述、把已上架项打回扫描态、让当前版本指向
+  未发布版本。被拒的尝试落审计（`console.authz.denied`）。
+- **Skill 提交人身份一律取令牌**：`skill_submit` 工具不再暴露 `authorId` / `authorName` / `orgId`
+  参数，署名与归属组织由调用凭证解析（人类取账号主归属，机器取凭证关联资源），解析不出归属组织
+  即拒绝。REST 提交同理，请求体里的同名字段被忽略。
+- **Skill 可见性裁决收成单点并覆盖所有出口**：新增 `skillHub.visibleTo`，控制台（列表 / 详情 /
+  下载 / 安装 / 评分）、工具面（`skill_search` / `skill_install`）、面板技能清单、门户（清单与
+  取包）统一调用。此前 `install` / `rate` 路由、`skill_search`、面板、门户各有绕过：组织受限的
+  Skill 在门户匿名可见且登录即可取包，`groups` 项在面板对所有人放行，`skill_search` 不带调用者
+  组织时按全员返回。现不可见一律按不存在处理；门户只公开 `visibility=all` 的已上架项。
+- **组织可见性改为「向下共享」**：`visibility=orgs` 的匹配从「调用者组织精确等于目标组织」改为
+  「目标组织落在调用者的可达范围内」——主归属 + 兼任组织 + 各自的上级链。即上级部门指定的 Skill
+  对其下级部门成员可用，下级部门指定的 Skill 对上级不可见。
+- **Agent 域关系裁决**：新增 `agentRegistry.relationOf` / `assertManageable` / `assertCallable`，
+  REST 与工具面共用同一口径。绑定 / 解绑用户路由补上负责人校验（绑定用户可签发 on-behalf-of
+  令牌、可轮换凭证，属接管级操作）；`agent_metrics_report` / `agent_bind_user` / `agent_transition` /
+  `agent_offline` 工具对他人 Agent 一律拒绝；A2A 点名调用（v1 `/a2a/invoke` 与 v2
+  `/agents/:slug/a2a`）加目标级裁决并回显 `decisionId` / `decisionReasons`。管理员口径取 `*` ∪
+  `agent.approve` ∪ `agent.offline`，不取 `agent.write`（后者是每个 Agent 凭证的默认权限点）。
+- **个人接入令牌两处加固**：`POST /api/authn/mcp-tokens` 仅限人类会话——持 `console.login` 的机器
+  主体此前可给自己签 30~90 天的长效令牌，绕开 client-credentials 的 2 小时口径；
+  `DELETE /api/authn/mcp-tokens/:jti` 只作用于个人接入令牌（`issuedBy=mcp-config`），此前可凭 jti
+  吊销自己名下的任意令牌。
+- **入场票据只存哈希**：入场票据（entry-ticket）落库改为存明文的 sha256，明文只在签发响应里出现
+  一次（与接入码同口径）。
+- **Agent 列表「负责人」列恒为空的问题**：Agent 属性表 schema 未声明 `ownerName`，登记时被按白名单
+  丢弃。现读侧按 `ownerId` 反查成员姓名兜底，列表、详情与 `agent_list` 工具均有值，存量数据无需迁移。
+
+**升级注意（行为变化）**
+
+- 跨组织点名调用 A2A 会被拒绝：调用方须是目标 Agent 的负责人、绑定用户、归属组织成员（含下级
+  部门）或管理员。同部门与上级部门的 Agent 凭证不受影响；外部运行时凭证（`refType=external`，
+  由管理员显式授予 `agent.a2a.invoke`）按被授权者放行。需要跨组织协作时，由管理员给调用方签发
+  外部凭证，或把目标 Agent 的归属组织调整到调用方的上级部门链上。
+- 同部门的开发者不再能绑定 / 解绑他人 Agent 的用户。
+- 组织受限 Skill（`visibility=orgs`）不再出现在门户，任何登录用户也不能再取包。
+- 升级瞬间在途的未兑换入场票据（默认有效期 120 秒）会失效，重新打开即可。
+
+**已知边界（待产品决策）**
+
+- 把 Skill 安装进他人负责的 Agent 仍只校验 Skill 可见性，不校验调用者对该 Agent 的管理权（安装会
+  回填目标 Agent 的关联 Skill）。这是既有产品路径（开发者把市场 Skill 装进同部门 Agent），是否
+  收口尚未决策，本轮未改。
 
 本文件记录对外可感知的版本节点。过程性批次明细（QA 报告、交接单、批次计划）见
 `docs/internal/`（不构成对外契约）；早期完整发布说明见 `docs/internal/release-notes-*.md`。

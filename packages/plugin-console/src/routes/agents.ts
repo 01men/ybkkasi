@@ -5,7 +5,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { HttpExchange, WorkforcePolicyRegistry } from '../../../platform-core/src/index.ts'
 import { newId, PlatformEvents } from '../../../platform-core/src/index.ts'
-import { AgentRegistryService } from '../../../plugin-agent/src/index.ts'
+import { AgentAccessDeniedError, AgentRegistryService } from '../../../plugin-agent/src/index.ts'
 import { nonbillableUsage } from '../../../plugin-usage/src/index.ts'
 import { t } from '../../../platform-i18n/src/index.ts'
 import type { ConsoleRouteDeps } from './deps.ts'
@@ -41,23 +41,26 @@ export function registerAgentRoutes(ctx: Context, deps: AgentRouteDeps): void {
    * （hermes-agent）可 200 改写他人 Agent（zcode-agent）名称，onboarding-prompt 带 rotate 还可
    * 轮换他人凭证形成完全接管。现收敛为：平台管理员（'*'）、Agent owner（人类）、绑定本 Agent
    * 的机器主体（refType=agent 自助通道）之外一律 403 并落 audit.authz.denied。
+   * A4（2026-12-01）：判定本体下沉到 agentRegistry.assertManageable，与工具面同口径、留痕在服务层；
+   * 管理员口径同时认 agent.approve / agent.offline（资源管理员的 agent.* 展开），仍不取 agent.write。
    */
   const assertAgentOwner = (exchange: HttpExchange, agentId: string): boolean => {
-    const info = caller(exchange)
-    if (info.permissions.includes('*')) return true
-    const agent = ctx.resourceCore.get('agent', agentId)
-    if (!agent) throw new Error(t('Agent 不存在：{id}', { id: agentId }))
-    const isOwner = info.kind === 'human' && info.userId !== undefined && agent.ownerId === info.userId
-    const isBoundMachine = info.kind === 'machine' && info.refType === 'agent' && info.refId === agentId
-    if (isOwner || isBoundMachine) return true
-    ctx.platformBus.emit('audit.authz.denied', {
-      actorId: info.userId ?? info.principalId,
-      actorName: info.name,
-      point: `agent.write(owner:${agentId})`,
-      path: exchange.path,
-    })
-    exchange.fail(403, 'FORBIDDEN', t('仅平台管理员与 Agent 负责人可变更「{name}」（owner 校验，QA A-04 同款）', { name: agent.name }))
-    return false
+    try {
+      ctx.agentRegistry.assertManageable(agentId, caller(exchange))
+      return true
+    } catch (error) {
+      if (error instanceof AgentAccessDeniedError) {
+        exchange.fail(403, 'FORBIDDEN', error.message, { decisionId: error.decisionId, decisionReasons: error.decisionReasons })
+        return false
+      }
+      throw error
+    }
+  }
+
+  /** 负责人显示名兜底（D1）：存量记录未持久化 attrs.ownerName，按 ownerId 反查成员姓名补入视图。 */
+  const withOwnerName = (agent: { ownerId: string; attrs: Record<string, unknown> }): object => {
+    const ownerName = ctx.agentRegistry.ownerNameOf(agent)
+    return ownerName === undefined ? agent : { ...agent, attrs: { ...agent.attrs, ownerName } }
   }
 
   guarded('GET', '/api/agents', 'agent.read', (exchange) => {
@@ -77,7 +80,7 @@ export function registerAgentRoutes(ctx: Context, deps: AgentRouteDeps): void {
       agents: ctx.resourceCore.list('agent')
         .filter((agent) => (explicitOrg ? agent.orgId === explicitOrg : orgFilter ? orgFilter(agent.orgId) : true))
         .map((agent) => ({
-          ...agent,
+          ...withOwnerName(agent),
           metrics: ctx.agentRegistry.metrics(agent.id),
           boundUserCount: ctx.agentRegistry.bindings().find((item) => item.agentId === agent.id).length,
           availableTransitions: ctx.resourceCore.availableTransitions('agent', agent.id),
@@ -206,6 +209,16 @@ export function registerAgentRoutes(ctx: Context, deps: AgentRouteDeps): void {
     const model = String(attrs.model ?? '')
     if (!model) return { ok: false, reason: t('Agent 未配置模型（model 属性为空）') }
     const info = caller(exchange)
+    // A4：点名调用加目标级关系裁决。agent.a2a.invoke 在每个 Agent 凭证的默认 scopes 里，
+    // 此前任一 Agent 凭证都能点名任意 online Agent；现要求负责人 / 绑定用户 / 归属组织成员 / 管理员。
+    let decision: { relation: string; decisionId: string; decisionReasons: string[] }
+    try {
+      decision = ctx.agentRegistry.assertCallable(agent.id, info)
+    } catch (error) {
+      if (!(error instanceof AgentAccessDeniedError)) throw error
+      exchange.fail(403, 'FORBIDDEN', error.message, { decisionId: error.decisionId, decisionReasons: error.decisionReasons })
+      return
+    }
     const orgId = (info.userId ? ctx.iam.users().get(info.userId)?.orgId : undefined) ?? agent.orgId ?? ''
     const subject = info.refType === 'agent' && info.refId ? `agent:${info.refId}` : (info.userId ? `user:${info.userId}` : `a2a:${info.principalId}`)
     const dataClass = input.dataClass === 'public' || input.dataClass === 'internal' || input.dataClass === 'secret' ? input.dataClass : undefined
@@ -235,7 +248,7 @@ export function registerAgentRoutes(ctx: Context, deps: AgentRouteDeps): void {
       ctx.audit.record({
         type: 'invoke', actorType: info.kind === 'human' ? 'human' : 'machine', actorId: subject, actorName: info.name,
         action: 'agent.a2a.invoke', resourceType: 'agent', resourceId: agent.id, resourceName: agent.name,
-        result: 'ok', detail: `runtime=${String(attrs.runtime ?? 'dsh')} autonomy=${String(attrs.autonomy ?? 'A0')} model=${result.model}${workforce ? t('；workforce=受管员工({employeeId})，{notice}', { employeeId: workforce.employeeId, notice: workforce.notice }) : ''}`,
+        result: 'ok', detail: `runtime=${String(attrs.runtime ?? 'dsh')} autonomy=${String(attrs.autonomy ?? 'A0')} model=${result.model} relation=${decision.relation} decisionId=${decision.decisionId}${workforce ? t('；workforce=受管员工({employeeId})，{notice}', { employeeId: workforce.employeeId, notice: workforce.notice }) : ''}`,
       })
       ctx.platformBus.emit(PlatformEvents.AgentA2aInvoked, {
         agentId: agent.id, slug: agent.slug, from: subject, model: result.model,
@@ -254,7 +267,7 @@ export function registerAgentRoutes(ctx: Context, deps: AgentRouteDeps): void {
       ctx.audit.record({
         type: 'invoke', actorType: info.kind === 'human' ? 'human' : 'machine', actorId: subject, actorName: info.name,
         action: 'agent.a2a.invoke', resourceType: 'agent', resourceId: agent.id, resourceName: agent.name,
-        result: 'error', detail: t('失败：{reason}', { reason }),
+        result: 'error', detail: t('失败：{reason}', { reason }) + ` relation=${decision.relation} decisionId=${decision.decisionId}`,
       })
       return { ok: false, reason, autonomy: String(attrs.autonomy ?? 'A0'), runtime: String(attrs.runtime ?? 'dsh') }
     }
@@ -294,7 +307,7 @@ export function registerAgentRoutes(ctx: Context, deps: AgentRouteDeps): void {
     machineAudit(exchange, id, agent.name)
     const principal = ctx.agentRegistry.machinePrincipal(id)
     return {
-      ...agent,
+      ...withOwnerName(agent),
       metrics: ctx.agentRegistry.metrics(id),
       boundUsers: ctx.agentRegistry.boundUsers(id),
       availableTransitions: ctx.resourceCore.availableTransitions('agent', id),
@@ -353,6 +366,8 @@ export function registerAgentRoutes(ctx: Context, deps: AgentRouteDeps): void {
   })
 
   guarded('POST', '/api/agents/:id/bindings', 'agent.write', (exchange) => {
+    // A4：绑定是接管级操作（绑定用户可签发 obo 令牌、可轮换凭证）——此前仅校验 agent.write
+    if (!assertAgentOwner(exchange, exchange.params['id']!)) return
     const { userId } = body<{ userId: string }>(exchange)
     const binding = ctx.agentRegistry.bindUser(exchange.params['id']!, userId, caller(exchange).name)
     changeLog(exchange, 'agent.bind_user', 'agent', binding.agentId, '', binding.userName)
@@ -360,6 +375,7 @@ export function registerAgentRoutes(ctx: Context, deps: AgentRouteDeps): void {
   })
 
   guarded('DELETE', '/api/agents/:id/bindings/:userId', 'agent.write', (exchange) => {
+    if (!assertAgentOwner(exchange, exchange.params['id']!)) return
     ctx.agentRegistry.unbindUser(exchange.params['id']!, exchange.params['userId']!)
     return { unbound: true }
   })

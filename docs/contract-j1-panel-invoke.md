@@ -23,6 +23,10 @@
 - `GET /api/panel/:dept/skills`（`panel.read`）→ `{ skills: [{ id, name, slug, summary, category, version }] }`
   ——skillhub **published** 且对调用人组织可见（`visibility='all'` 全量；`'orgs'` 时按 `targetOrgs` 含调用人
   所属组织才可见），按下载量降序。
+  > **2026-12-01 后续变更（安全加固）**：可见性判定改走 skillhub 单点裁决 `skillHub.visibleTo`，面板不再
+  > 自带一套过滤。两处差异：① `'orgs'` 的匹配范围由「调用人所属组织」扩为「调用人可达组织范围」——
+  > 主归属 + 兼任 + 各自的上级链（上级部门指定的技能对下级部门成员可见）；② `visibility='groups'` 的
+  > 技能此前在面板对所有人放行，现按 fail-closed 不可见。面板仍只按组织范围过滤，不带作者 / 管理员身份。
 - `POST /api/panel/:dept/skills/invoke`（`panel.write`）入参
   `{ skill, message, channelId?, model?, uniqueKey? }`，`message ≤ 10000` 字符：
   - **降级语义（J1 核心）**：可预判失败以 **HTTP 200 + `ok:false` + `reason`** 回包——降级是数据不是传输错误；

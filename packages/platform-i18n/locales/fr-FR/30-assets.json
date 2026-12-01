@@ -465,5 +465,7 @@
   "高风险 Skill 才需要安全加签，当前等待领域审批": "Seuls les Skills à haut risque exigent le contre-scellement sécurité ; en attente de l'examen de domaine",
   "（手工配置凭证，未走接入码）": "(identifiants configurés manuellement, sans code d'intégration)",
   "（跨分支所领导部门「{org}」）": " (service dirigé inter-branche « {org} »)",
-  "（需走审批申请例外）": " (exception à demander via l'approbation)"
+  "（需走审批申请例外）": " (exception à demander via l'approbation)",
+  "同名 Skill「{name}」已存在，仅作者本人或平台管理员可追加版本": "Un Skill nommé « {name} » existe déjà ; seul son auteur ou un administrateur de la plateforme peut ajouter une nouvelle version",
+  "无法解析调用者的归属组织，提交已拒绝（fail-closed）": "Impossible de résoudre l'organisation d'appartenance de l'appelant ; soumission refusée (fail-closed)"
 }

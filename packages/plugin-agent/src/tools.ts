@@ -11,10 +11,25 @@ export const inject = ['tools', 'agentRegistry', 'resourceCore', 'iam', 'audit']
 export function apply(ctx: Context) {
   const t = ctx.tools
 
-  /** 登记/评审类工具的调用方投影（fail-closed）：owner 取令牌身份，禁止从 args 组装。 */
-  const registrarOf = (principal?: ToolPrincipal): { id: string; name: string } => {
+  /** 调用方身份（fail-closed）：入口未注入令牌身份即拒绝，禁止降级到共享身份。 */
+  const principalOf = (principal?: ToolPrincipal): ToolPrincipal => {
     if (!principal) throw new Error(translate('工具执行缺少身份上下文（fail-closed）'))
-    return { id: principal.userId ?? principal.principalId, name: principal.name }
+    return principal
+  }
+
+  /** 登记/评审类工具的调用方投影：owner 取令牌身份，禁止从 args 组装。 */
+  const registrarOf = (principal?: ToolPrincipal): { id: string; name: string } => {
+    const actor = principalOf(principal)
+    return { id: actor.userId ?? actor.principalId, name: actor.name }
+  }
+
+  /**
+   * 目标 Agent 的管理权裁决（A4）：此前工具面只校验权限点、agentId 取自参数——agent.write 是
+   * 每个 Agent 凭证的默认权限点，任一 Agent 凭证都能对他人 Agent 提报指标 / 绑定用户 / 发起流转。
+   * 现与 REST 的 assertAgentOwner 同口径（负责人 / 本体机器凭证 / 管理员），拒绝在服务层留痕。
+   */
+  const assertManageable = (agentId: string, principal?: ToolPrincipal): void => {
+    ctx.agentRegistry.assertManageable(agentId, principalOf(principal))
   }
 
   t.register(defineTool({
@@ -34,7 +49,7 @@ export function apply(ctx: Context) {
           const metrics = ctx.agentRegistry.metrics(agent.id)
           return {
             id: agent.id, name: agent.name, slug: agent.slug, status: agent.status,
-            model: agent.attrs['model'], owner: agent.attrs['ownerName'],
+            model: agent.attrs['model'], owner: ctx.agentRegistry.ownerNameOf(agent),
             calls: metrics.calls, successRate: metrics.successRate, tokens: metrics.tokens,
           }
         }),
@@ -73,7 +88,8 @@ export function apply(ctx: Context) {
       requesterName: { type: 'string', required: true, description: '发起人姓名' },
     },
     output: { type: 'object', additionalProperties: true },
-    async execute(args) {
+    async execute(args, exec) {
+      assertManageable(String(args.agentId), exec.principal)
       const approval = ctx.agentRegistry.requestOffline(args.agentId, { id: args.requesterId, name: args.requesterName }, args.reason)
       const impact = ctx.resourceCore.impact('agent', args.agentId)
       return {
@@ -108,30 +124,30 @@ export function apply(ctx: Context) {
       date: { type: 'string', description: '指标日期 YYYY-MM-DD（默认今天；补录历史时指定）' },
     },
     output: { type: 'object', additionalProperties: true },
-    async execute(args) {
-      const agentId = String(args.agentId)
-      ctx.agentRegistry.reportUsage(agentId, {
+    async execute(args, exec) {
+      assertManageable(String(args.agentId), exec.principal)
+      ctx.agentRegistry.reportUsage(String(args.agentId), {
         ...(args.dau !== undefined ? { dau: Number(args.dau) } : {}),
         ...(args.sessions !== undefined ? { sessions: Number(args.sessions) } : {}),
         ...(args.uniqueUsers !== undefined ? { uniqueUsers: Number(args.uniqueUsers) } : {}),
         ...(args.date !== undefined && args.date !== '' ? { date: String(args.date) } : {}),
       })
-      return { reported: true, metrics: ctx.agentRegistry.metrics(agentId) }
+      return { reported: true, metrics: ctx.agentRegistry.metrics(String(args.agentId)) }
     },
   }))
 
   t.register(defineTool({
     name: 'agent_bind_user',
-    description: '为 Agent 绑定用户（记录"哪些用户可使用该 Agent"，使用即授权留痕）。',
+    description: '为 Agent 绑定用户（记录"哪些用户可使用该 Agent"，使用即授权留痕）。仅 Agent 负责人、本体机器凭证或管理员可操作。',
     permission: 'agent.write',
     parameters: {
       agentId: { type: 'string', required: true, description: 'Agent ID' },
       userId: { type: 'string', required: true, description: '用户 ID' },
-      actor: { type: 'string', description: '操作人' },
     },
     output: { type: 'object', additionalProperties: true },
-    async execute(args) {
-      const binding = ctx.agentRegistry.bindUser(args.agentId, args.userId, args.actor ?? 'agent-tool')
+    async execute(args, exec) {
+      assertManageable(String(args.agentId), exec.principal)
+      const binding = ctx.agentRegistry.bindUser(args.agentId, args.userId, exec.principal?.name ?? 'agent-tool')
       return { agentId: binding.agentId, userId: binding.userId, boundAt: binding.boundAt }
     },
   }))
@@ -195,6 +211,7 @@ export function apply(ctx: Context) {
     async execute(args, exec) {
       const registrar = registrarOf(exec.principal)
       const actor = { id: registrar.id, name: registrar.name }
+      assertManageable(String(args.agentId), exec.principal)
       if (args.action === 'online') {
         const approval = ctx.agentRegistry.requestOnline(String(args.agentId), actor)
         return { approvalId: approval.id, status: approval.status, note: '上线为 L4 操作，已创建审批单；经 approval_decide 通过后自动执行（高风险单需 confirmed=true 二次确认）' }

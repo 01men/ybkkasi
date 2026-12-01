@@ -26,6 +26,7 @@ import { PlatformEvents } from '../../platform-core/src/bus.ts'
 import type { SceneActivity, ScenegraphPack } from '../../platform-core/src/scenegraph.ts'
 import { ACTIVITY_LABELS } from '../../platform-core/src/scenegraph.ts'
 import type { WorkforcePolicyRegistry } from '../../platform-core/src/workforce-port.ts'
+import type { SkillViewer } from '../../plugin-skillhub/src/index.ts'
 import { newId } from '../../platform-core/src/ids.ts'
 import { resolvePanelModelGateway } from './llm-bridge.ts'
 import type { AuditLogRecord } from '../../plugin-audit/src/index.ts'
@@ -893,26 +894,36 @@ export class PanelService extends Service {
   // -- 技能直调（C1-2 / J1 消费面：对话框 @技能名/斜杠命令主通道） ----------------------------
 
   /**
-   * 面板可直调的已上架技能清单（skillhub published + 调用人组织可见）。
-   * 与 skillhub.search 同一套可见性口径（visibility=orgs 时按调用人组织过滤）；
-   * 仅 published 可直调（deprecated/offline 不给面板点名）。
+   * 面板可直调的已上架技能清单（skillhub published + 调用人可见）。
+   * A3（2026-12-01）：可见性统一走 skillHub.visibleTo——此前这里只判 published 与 orgs 精确匹配，
+   * 'groups' 项对所有人放行，且与控制台 / 工具面各写一套判定。仅 published 可直调
+   * （deprecated/offline 不给面板点名）。
+   * 入参：调用者投影（推荐，含主归属 / 兼任 / 祖先链）；兼容字符串组织 ID（补祖先链后按向下共享判定）。
    */
-  listInvokeableSkills(viewerOrgId?: string): Array<{ id: string; name: string; slug: string; summary: string; category: string; version: string }> {
+  listInvokeableSkills(viewer?: SkillViewer | string): Array<{ id: string; name: string; slug: string; summary: string; category: string; version: string }> {
     const hub = this.soft('skillHub')
     if (!hub) return []
+    const iam = this.soft('iam')
+    const resolved: SkillViewer = typeof viewer === 'string'
+      ? { actorId: '', orgScope: [viewer, ...(viewer ? (iam?.orgAncestorIds?.(viewer) ?? []) : [])], privileged: false }
+      : (viewer ?? { actorId: '', orgScope: [], privileged: false })
     return hub.skills().all()
-      .filter((skill) => {
-        if (skill.status !== 'published') return false
-        if (skill.visibility === 'orgs') {
-          if (!viewerOrgId || !skill.targetOrgs.includes(viewerOrgId)) return false
-        }
-        return true
-      })
+      .filter((skill) => skill.status === 'published' && hub.visibleTo(skill, resolved))
       .sort((a, b) => b.stats.downloads - a.stats.downloads)
       .map((skill) => ({
         id: skill.id, name: skill.name, slug: skill.slug,
         summary: skill.summary, category: skill.category, version: skill.currentVersion,
       }))
+  }
+
+  /**
+   * 面板调用者（按 userId）→ Skill 可见性投影：主归属 + 兼任 + 祖先链；无用户则无组织（fail-closed）。
+   * 面板是「对我的部门开放什么」的消费面：只按组织范围过滤，不带作者身份——作者 / 管理员
+   * 把自己的技能限定到别的组织后，在面板直调面同样不可见（J1 契约，selftest 锁定）。
+   */
+  skillViewerOf(userId?: string): SkillViewer {
+    const viewer = this.soft('skillHub')?.viewerOf({ kind: 'human', principalId: userId ?? '', userId, permissions: [] })
+    return viewer ? { ...viewer, actorId: '' } : { actorId: '', orgScope: [], privileged: false }
   }
 
   /**
@@ -931,8 +942,8 @@ export class PanelService extends Service {
     // #17：根组织只用于计量归属（PR #18 安全修复）；没有用户组织的机器主体
     // 不能因计量兜底而获得根组织受限技能的可见性——可见性按真实调用者组织判定。
     const { orgId } = this.resolveOrgId(options.userId)
-    const viewerOrg = this.callerOrgId(options.userId)
-    const invokeable = this.listInvokeableSkills(viewerOrg || undefined)
+    const viewer = this.skillViewerOf(options.userId)
+    const invokeable = this.listInvokeableSkills(viewer)
     // 按名全名匹配优先，slug 兜底（技能名常含中文与空格，通用 regex 兜不了）
     const skill = invokeable.find((item) => item.name === name) ?? invokeable.find((item) => item.slug === name)
     if (!skill) {

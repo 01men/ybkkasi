@@ -83,6 +83,8 @@ export interface PortalSkillSource {
   orgId: string
   authorName: string
   status: string
+  /** 可见性：缺省视为 'all'（结构化类型，兼容早期构造的源对象）。 */
+  visibility?: 'all' | 'orgs' | 'groups'
   currentVersion: string
   versions: Array<{ status: string; publishedAt?: string }>
 }
@@ -195,10 +197,14 @@ export function mapEmployees(entities: ResourceEntity[], mctx: PortalMappingCont
     })
 }
 
-/** 已上架 Skill → 门户 /skills（launchDate 取最近一次版本上架时间）。 */
+/**
+ * 已上架 Skill → 门户 /skills（launchDate 取最近一次版本上架时间）。
+ * A3（2026-12-01）：门户是对外/匿名面，只公开 visibility='all' 的已上架项——此前只判 status，
+ * 'orgs' / 'groups' 的 Skill 在门户可见（含部门名与作者）且登录即可取包。
+ */
 export function mapSkills(skills: PortalSkillSource[], mctx: PortalMappingContext): PortalSkill[] {
   return skills
-    .filter((skill) => skill.status === 'published')
+    .filter((skill) => skill.status === 'published' && (skill.visibility ?? 'all') === 'all')
     .map((skill) => {
       const publishedAt = skill.versions
         .filter((version) => version.status === 'published' && version.publishedAt)
@@ -212,7 +218,7 @@ export function mapSkills(skills: PortalSkillSource[], mctx: PortalMappingContex
         desc: s(skill.summary) || s(skill.description),
         dept: mctx.deptName(skill.orgId) || s(skill.authorName),
         version: s(skill.currentVersion),
-        // 已上架技能包的公开下载端点（门户免鉴权可下载，平台侧登记下载计量）
+        // 已上架技能包的公开下载端点（门户登录后可下载，平台侧登记下载计量）
         downloadUrl: mctx.skillDownloadUrl(s(skill.id)),
         launchDate: /^\d{4}-\d{2}-\d{2}/.test(publishedAt) ? publishedAt.slice(0, 10) : '',
       }

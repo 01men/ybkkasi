@@ -31,6 +31,11 @@ contract-c3 v1 声明的四项「不在范围」，本版补齐三项半：
 ## 三、v1 端点兼容声明（不破坏）
 
 - `POST /api/agents/:idOrSlug/a2a/invoke` **原样保留**（权限点 `agent.a2a.invoke` 不变），行为仍是 v1 单轮平台代答——存量调用方零感知。
+  > **2026-12-01 后续变更（安全加固）**：v1 与 v2 两个端点均在权限点之后增加**目标级关系裁决**——
+  > 调用方须是目标 Agent 的负责人 / 绑定用户 / 归属组织成员（向下共享）/ 管理员；非 Agent 本体的
+  > 机器凭证（`refType=external` 等）持 `agent.a2a.invoke` 即按被授权者放行。无关组织的调用方现返回
+  > 403（v1）或 `-32002 CALLER_NOT_AUTHORIZED`（v2），并回显 `decisionId` / `decisionReasons`。
+  > 协议形状不变，仅越权调用从「放行」变为「拒绝」。详见 `CHANGELOG.md` 的 Unreleased 一节。
 - `agent.a2a.invoked` 事件继续发射，payload 增加可选 `taskId`/`contextId` 键（additive）。
 - v1 的计量口径（零价快照 `resource=agent:<id>`、幂等键 `a2a:<agentId>:<principal>:<序号>`）在 v2 任务收口时延续，幂等键细化为 `a2a:<agentId>:<principal>:<taskId>`（+ 尝试序号 `:a<n>`），审计类型仍为 `agent.a2a.invoke`（invoke 双分支）。
 

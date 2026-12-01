@@ -402,15 +402,51 @@ export class A2aCollabService extends Service {
 
   // -- 治理检查五项（受理后、转译 UHP 前；任一不过即 rejected 并留痕）-------------------------
 
+  /**
+   * 调用方与目标员工的归属关系（A4）：机器凭证按员工归属组织判定；OBO 链路（人类经员工凭证
+   * 代表其发起协作，E-2/Q-6）另看真实发起人——两者任一成立即放行，且不留下误导性的拒绝审计。
+   */
+  private callerRelationOf(agent: { id: string }, caller: CallerRefLike): { allowed: boolean; relation?: string; decisionId: string; decisionReasons: string[] } {
+    const direct = this.ctx.agentRegistry.decideCallable(agent.id, caller)
+    if (direct.allowed || !caller.onBehalfOfUser) return direct
+    return this.ctx.agentRegistry.decideCallable(agent.id, { ...caller, kind: 'human', userId: caller.onBehalfOfUser, refType: undefined, refId: undefined })
+  }
+
   private async governanceCheck(input: {
     agent: { id: string; name: string; slug: string; status: string; orgId: string; attrs: Record<string, unknown> }
     dataClass: DataClass
     message: string
     callerAutonomy: Autonomy
-  }): Promise<{ ok: true; approvalRequired: boolean } | { ok: false; code: string; message: string }> {
+    caller: CallerRefLike
+  }): Promise<
+    | { ok: true; approvalRequired: boolean; relation: string; decisionId: string }
+    | { ok: false; code: string; message: string; decisionId?: string; decisionReasons?: string[] }
+  > {
     const { agent } = input
     // 1. 权限点：由 /api 路由 guarded('agent.a2a.invoke') 在 HTTP 边界强制（fail-closed），此处登记语义位。
     if (agent.status !== 'online') return { ok: false, code: 'TARGET_NOT_ONLINE', message: t('被调员工未上线（{status}），A2A 仅对 online 开放', { status: agent.status }) }
+    // 1b. 调用方归属关系（A4）：权限点只说明「能发起协作」，不代表能点名任意员工——
+    //     agent.a2a.invoke 在每个 Agent 凭证的默认 scopes 里，此前任一 Agent 凭证都能点名任意 online 员工。
+    //     现要求调用方是目标员工的负责人 / 绑定用户 / 归属组织成员（向下共享）/ 管理员；
+    //     非 Agent 本体的机器凭证（外部运行时等）持 agent.a2a.invoke 即管理员显式授权的调用通道，按被授权者放行。
+    const relation = this.callerRelationOf(agent, input.caller)
+    if (!relation.allowed) {
+      this.ctx.platformBus.emit('audit.authz.denied', {
+        actorId: input.caller.userId ?? input.caller.principalId,
+        actorName: input.caller.name,
+        point: `agent.invoke(owner:${agent.id})`,
+        path: `agent:${agent.id}`,
+        decisionId: relation.decisionId,
+        decisionReasons: relation.decisionReasons,
+      })
+      return {
+        ok: false,
+        code: 'CALLER_NOT_AUTHORIZED',
+        message: t('调用方与被调员工无归属关系（非负责人 / 绑定用户 / 归属组织成员 / 管理员），本次协作拒绝并留痕'),
+        decisionId: relation.decisionId,
+        decisionReasons: relation.decisionReasons,
+      }
+    }
     // 2. 在线 + 非冻结 + workforce permit 覆盖
     //    受管员工（workforce 绑定 active + 员工在岗 + 任用生效）permit 覆盖成立；
     //    绑定存在但失效（离岗/任用撤销/绑定停用）→ 拒绝（Q-22/D-4）；
@@ -472,7 +508,7 @@ export class A2aCollabService extends Service {
       if (rule.matchKeyword && input.message.includes(rule.matchKeyword)) return true
       return false
     })
-    return { ok: true, approvalRequired }
+    return { ok: true, approvalRequired, relation: relation.relation ?? 'unknown', decisionId: relation.decisionId }
   }
 
   /**
@@ -567,13 +603,15 @@ export class A2aCollabService extends Service {
 
     // 新任务路径
     const governance = await this.governanceCheck({
-      agent, dataClass: requested, message: input.message, callerAutonomy,
+      agent, dataClass: requested, message: input.message, callerAutonomy, caller,
     })
     if (!governance.ok) {
       const task = this.createTaskRecord({ caller, agent, message: input.message, dataClass: requested, callerAutonomy, targetAutonomy })
       this.transition(task.taskId, 'rejected', governance.message)
-      this.auditTask(this.tasks().findOne((item) => item.taskId === task.taskId)!, 'a2a.task.rejected', 'denied', governance.message)
-      throw new GovernanceError(governance.code, governance.message)
+      this.auditTask(this.tasks().findOne((item) => item.taskId === task.taskId)!, 'a2a.task.rejected', 'denied',
+        governance.decisionId ? `${governance.message} decisionId=${governance.decisionId} reasons=${(governance.decisionReasons ?? []).join(',')}` : governance.message)
+      throw new GovernanceError(governance.code, governance.message,
+        governance.decisionId ? { decisionId: governance.decisionId, decisionReasons: governance.decisionReasons ?? [] } : undefined)
     }
 
     // 协商引擎：A0-A3 矩阵仅约束「数字员工互调」（矩阵的行/列都是员工自治级别）；
@@ -598,7 +636,7 @@ export class A2aCollabService extends Service {
       // Q-21：调用方可指定协作链 ID（metadata.contextId），同链多 Task 才能被计量归集
       ...(input.contextId ? { contextId: input.contextId } : {}),
     })
-    this.auditTask(task, 'a2a.task.accepted', 'ok', t('治理检查五项通过，协商引擎判定 {mode}', { mode }))
+    this.auditTask(task, 'a2a.task.accepted', 'ok', t('治理检查五项通过，协商引擎判定 {mode}', { mode }) + ` relation=${governance.relation} decisionId=${governance.decisionId}`)
 
     if (mode === 'single_turn') return this.runSingleTurn(this.tasks().findOne((item) => item.taskId === task.taskId)!)
     // 敏感操作审批规则命中（单轮问答不构成操作，豁免）：执行类/协商类任务一律先挂审批工单
@@ -1240,9 +1278,12 @@ export class NotFoundError extends Error {}
 export class ForbiddenError extends Error {}
 export class GovernanceError extends Error {
   readonly code: string
-  constructor(code: string, message: string) {
+  /** 关系裁决编号与原因（CALLER_NOT_AUTHORIZED 时存在），随 JSON-RPC error.data 回显供调用方留痕。 */
+  readonly decision?: { decisionId: string; decisionReasons: string[] }
+  constructor(code: string, message: string, decision?: { decisionId: string; decisionReasons: string[] }) {
     super(message)
     this.code = code
+    this.decision = decision
   }
 }
 
@@ -1383,7 +1424,7 @@ export function apply(ctx: Context) {
       jsonRpcError(exchange, id, -32601, t('未知 A2A 方法：{method}（支持 message/send·stream、tasks/get·list·cancel）', { method }))
     } catch (error) {
       if (error instanceof NotFoundError) return jsonRpcError(exchange, id, -32001, error.message)
-      if (error instanceof GovernanceError) return jsonRpcError(exchange, id, -32002, error.message, { code: error.code })
+      if (error instanceof GovernanceError) return jsonRpcError(exchange, id, -32002, error.message, { code: error.code, ...(error.decision ?? {}) })
       // 归属/写闸门拒绝用保留码 -32003（与参数错误 -32000 区分，便于客户端与审计分流）
       if (error instanceof ForbiddenError) return jsonRpcError(exchange, id, -32003, error.message, { code: 'FORBIDDEN' })
       return jsonRpcError(exchange, id, -32000, error instanceof Error ? error.message : String(error))
