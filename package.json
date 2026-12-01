@@ -46,6 +46,7 @@
     "test:cli": "node --test cli/tests/*.test.mjs",
     "lint:manifests": "node --experimental-strip-types scripts/lint-manifests.mjs",
     "manifests": "node scripts/gen-manifests.mjs",
+    "align:categories": "node --experimental-strip-types scripts/align-asset-categories.mjs",
     "lint:boot-order": "node --experimental-strip-types scripts/check-boot-order.mjs",
     "lint:cjk": "node scripts/lint-cjk-coverage.mjs",
     "lint:i18n": "node scripts/lint-i18n-coverage.mjs",

@@ -2,7 +2,7 @@
 id: dsh-plugin-flow-core
 version: 1.5.0
 label: 事务流引擎（TF 编排/模板库/SLA/甘特）
-depends: ['dsh-plugin-platform-core', 'dsh-plugin-iam']
+depends: ['dsh-plugin-platform-core', 'dsh-plugin-iam', 'dsh-plugin-audit']
 provides:
   services:
     - flow

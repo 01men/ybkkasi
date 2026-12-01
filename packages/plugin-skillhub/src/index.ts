@@ -11,7 +11,11 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import { Service } from '@deepseek-ai/cordis'
-import { PlatformEvents, createZip, newId, slugify, alignAssetCategory, withLegacyCategories, type Collection, type RecordBase } from '../../platform-core/src/index.ts'
+import {
+  PlatformEvents, createZip, newId, slugify, alignAssetCategory, withLegacyCategories,
+  isAssetCategory, isLegacyCategoryLabel, isUncategorized, normalizeAssetCategory,
+  type Collection, type RecordBase,
+} from '../../platform-core/src/index.ts'
 import { t } from '../../platform-i18n/src/index.ts'
 import * as skillhubTools from './tools.ts'
 
@@ -65,6 +69,8 @@ export interface SkillRecord extends RecordBase {
   slug: string
   category: string
   tags: string[]
+  /** 原分类值留痕（B6）：提交或编辑时给出的非标准分类名（如旧市场的「办公提效」），不再混进 tags。 */
+  legacyTags?: string[]
   summary: string
   description: string
   authorId: string
@@ -319,18 +325,23 @@ export class SkillHubService extends Service {
         status: 'scanning',
         ...(input.summary !== undefined ? { summary: input.summary } : {}),
         ...(input.description !== undefined ? { description: input.description } : {}),
+        // B6：追加版本时带了分类 / 标签，与创建路径同口径归一（此前这两个字段被静默丢弃）
+        ...(input.category !== undefined || input.tags !== undefined
+          ? classify(input.category, input.tags, existing)
+          : {}),
       })
       this.runScan(updated.id, version.version)
       return this.skills().get(updated.id)!
     }
-    // 分类对齐到平台标准口径（ASSET_CATEGORIES）；非标准原值保留进 tags 不丢信息
-    const aligned = alignAssetCategory(input.category, input.tags ?? [])
+    // 分类对齐到平台标准口径（ASSET_CATEGORIES）；非标准原值留痕到 legacyTags（B6）
+    const classified = classify(input.category, input.tags)
     const created = this.skills().insert({
       id: newId('skl'),
       name: input.name,
       slug,
-      category: aligned.category,
-      tags: aligned.tags,
+      category: classified.category,
+      tags: classified.tags,
+      legacyTags: classified.legacyTags ?? [],
       summary: input.summary ?? input.content.split('\n')[0]?.slice(0, 80) ?? '',
       description: input.description ?? '',
       authorId: input.authorId,
@@ -520,11 +531,13 @@ export class SkillHubService extends Service {
     }
     const allowed = ['name', 'category', 'tags', 'summary', 'description', 'visibility', 'targetOrgs', 'applicableModels', 'deps', 'cover', 'authorName'] as const
     const changes = Object.fromEntries(allowed.map((key) => [key, patch[key]]).filter(([, value]) => value !== undefined))
-    // 分类对齐到平台标准口径（ASSET_CATEGORIES）；非标准原值保留进 tags 不丢信息
+    // 分类 / 标签归一（B6）：与提交同口径——分类对齐标准口径，非标准原值留痕到 legacyTags，不再塞回 tags；
+    // 只改标签时沿用现分类（现分类为「未标注」且首个标签是类目名时借机补上）
     if (changes['category'] !== undefined || changes['tags'] !== undefined) {
-      const aligned = alignAssetCategory(changes['category'] ?? skill.category, changes['tags'] ?? skill.tags)
-      changes['category'] = aligned.category
-      changes['tags'] = aligned.tags
+      const classified = classify(changes['category'], changes['tags'], skill)
+      changes['category'] = classified.category
+      if (changes['tags'] !== undefined) changes['tags'] = classified.tags
+      if (classified.legacyTags) changes['legacyTags'] = classified.legacyTags
     }
     if (Object.keys(changes).length === 0) return skill
     // 名称可改、slug 不变：slug 是安装依赖回填（agent.attrs.skills）的引用键
@@ -725,8 +738,10 @@ export class SkillHubService extends Service {
     let list = this.skills().find((skill) => {
       const inFlight = options.includePending === true && ['pending_approval', 'scanning'].includes(skill.status)
       if (!['published', 'deprecated'].includes(skill.status) && !inFlight) return false
-      if (options.category && skill.category !== options.category) return false
-      if (options.tag && !skill.tags.includes(options.tag)) return false
+      // B6：分类参数与记录分类都先归一再比较——未迁移的存量记录（分类仍是「办公提效」这类遗留值）
+      //     也能按标准类目搜到；标签匹配含留痕的原分类名，迁移前后的数据口径一致
+      if (options.category && normalizeAssetCategory(skill.category) !== normalizeAssetCategory(options.category)) return false
+      if (options.tag && !skill.tags.includes(options.tag) && !(skill.legacyTags ?? []).includes(options.tag)) return false
       if (options.viewer) {
         if (!this.visibleTo(skill, options.viewer)) return false
       } else if (skill.visibility !== 'all') {
@@ -768,6 +783,38 @@ function bumpMinor(version: string): string {
   parts[1] = (parts[1] ?? 0) + 1
   parts[2] = 0
   return parts.join('.')
+}
+
+/**
+ * Skill 的分类 / 标签归一（创建、追加版本、编辑三条写入口共用，B6）：
+ *   - category 对齐到平台标准口径；显式给出时以它为准；
+ *   - 只给 tags 时，首个标签本身是类目名（标准类目或遗留分类名）才作为分类——tags 因此可以作
+ *     唯一写入口，普通标签不会被当成分类；已有记录若分类已是「未标注」则借此补上，否则保持现分类；
+ *   - 新建时完全没给分类则落「未标注」；
+ *   - tags 原样保留（未传则沿用记录现值），不再把非标准分类名塞进去；
+ *   - 非标准原值并入 legacyTags 留痕（去重）。
+ */
+function classify(
+  category: unknown,
+  tags: readonly string[] | undefined,
+  current?: { category?: string; tags?: string[]; legacyTags?: string[] },
+): { category: string; tags: string[]; legacyTags?: string[] } {
+  const nextTags = tags ?? current?.tags ?? []
+  let source = String(category ?? '').trim()
+  if (!source) {
+    const first = String(nextTags[0] ?? '').trim()
+    const firstIsCategory = first !== '' && (isAssetCategory(first) || isLegacyCategoryLabel(first))
+    if (firstIsCategory && (!current || isUncategorized(current.category))) source = first
+    else if (current) source = current.category ?? ''
+  }
+  const aligned = alignAssetCategory(source, nextTags)
+  const legacy = new Set(current?.legacyTags ?? [])
+  if (aligned.legacy) legacy.add(aligned.legacy)
+  return {
+    category: aligned.category,
+    tags: aligned.tags,
+    ...(legacy.size > 0 ? { legacyTags: [...legacy] } : {}),
+  }
 }
 
 /** 提交包校验：base64 可解码、ZIP 魔数（PK\u0003\u0004）、体积 ≤ 32MB。 */

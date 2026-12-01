@@ -8,7 +8,7 @@ import {
   fmtNum, fmtPct, timeAgo, emptyState, sparkline, barChart, lineChart, maybeShowConceptCard,
   multiSelectField, mountSearchableSelects,
 } from '../ui.js'
-import { ASSET_CATEGORIES, assetCategory } from '../taxonomy.js'
+import { ASSET_CATEGORIES, assetCategory, categorySelectOptions, categorySelectValue } from '../taxonomy.js'
 
 const ICON_COLORS = { kb: ['#eef6ff', '#0052D9'], chart: ['#ecfdf5', '#10b981'], ticket: ['#fff7ed', '#f97316'], hr: ['#f5f3ff', '#8b5cf6'], fx: ['#fef2f2', '#ef4444'], mcp: ['#eff6ff', '#3b82f6'] }
 
@@ -512,7 +512,7 @@ function openDeployWizard(ctx) {
         <div class="form-grid">
           ${field('服务名称', inputField('name', { value: state.name }), { required: true })}
           ${field('服务标识', inputField('slug', { value: state.slug, placeholder: '小写字母与中划线' }), { hint: '唯一标识，用于权限组与调用' })}
-          ${field('业务分类', selectField('category', ASSET_CATEGORIES.map((c) => ({ value: c, label: rqI18n.t(c) })), { value: state.category }), { hint: '各资产板块统一口径，市场/目录按此筛选' })}
+          ${field('业务分类', selectField('category', categorySelectOptions(rqI18n.t), { value: categorySelectValue(state.category) }), { hint: '各资产板块统一口径，市场/目录按此筛选' })}
           ${field(isExternal ? '服务 Endpoint' : '运行地址', inputField('endpoint', { value: state.endpoint, placeholder: isExternal ? 'https://your-mcp.example.com/mcp' : '自动生成' }), { required: isExternal, full: true })}
           <div class="form-item">
             <label class="form-label">传输协议</label>

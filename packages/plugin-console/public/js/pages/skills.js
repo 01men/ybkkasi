@@ -15,13 +15,18 @@ import {
   searchableSelectField, mountSearchableSelects,
 } from '../ui.js'
 import { sectionHead, chipRow, heatStrip, emptyHint } from '../components/asset-drawer.js'
-import { ASSET_CATEGORIES } from '../taxonomy.js'
+import { UNCATEGORIZED_LABEL, categorySelectOptions, categorySelectValue } from '../taxonomy.js'
 
 /** Agent 状态枚举（协议值 ASCII）→ 选择器选项中文伴随（option 纯文本不能用 statusBadge） */
 const AGENT_STATUS_LABEL = { online: '已上线', offline: '已下线', draft: '开发中', archived: '已归档' }
 
 export async function renderSkills(content, params, ctx) {
+  // B5（2026-12-01）：#page-content 在页面间复用，首个请求返回时用户可能已切页——过期渲染必须静默丢弃，
+  // 否则会把正在显示的新页面覆盖掉。页面级 DOM 查询一律限定在 content 作用域（不再全局找 id）。
+  const isStale = () => ctx?.isStale?.() === true
+  const q = (selector) => $(selector, content)
   const data = await api.get('/api/skills')
+  if (isStale()) return
   // 首次访问概念卡（易用性整改：Skill 术语对业务成员有门槛）
   maybeShowConceptCard(content, 'skills', {
     icon: 'sparkles',
@@ -61,17 +66,22 @@ export async function renderSkills(content, params, ctx) {
   // 30 天热力数据：卡片热力条与全局热力图共用一次拉取（usage 计量 + 下载流水回填，真实数据）
   const heatState = { byId: new Map() }
   let lastSkills = []
+  // 请求序号：搜索 / 筛选 / 排序连点时，先发的慢响应后到不得覆盖后发的结果
+  let refreshSeq = 0
 
   const refresh = async () => {
+    const seq = ++refreshSeq
     const query = api.qs(state.mode === 'mine' ? { mine: 1 } : state.mode === 'review' ? { pending: 1 } : { q: state.q || undefined, category: state.cat || undefined, sort: state.sort })
     const result = await api.get('/api/skills' + query)
+    // 过期响应丢弃：已有更新的请求，或用户已离开本页
+    if (seq !== refreshSeq || isStale()) return
     renderCards(result.skills ?? [])
     void updateReviewBadge()
   }
 
   function renderCards(skills) {
     lastSkills = skills
-    const holder = $('#skill-cards')
+    const holder = q('#skill-cards')
     if (!holder) return
     holder.innerHTML = ''
     if (!skills.length) {
@@ -79,7 +89,8 @@ export async function renderSkills(content, params, ctx) {
         title: state.mode === 'review' ? '没有待审批的 Skill' : state.mode === 'mine' ? '你还没有提交过 Skill' : '没有匹配的 Skill',
         desc: state.mode === 'market' ? '换个关键字或分类试试' : '提交第一个 Skill 到市场，让能力复用起来',
         actionText: state.mode === 'market' ? undefined : '提交 Skill',
-        onAction: () => $('#skill-submit').click(),
+        // 没有提交权限的用户页面上没有该按钮（空态只对「我的提交」出现，而提交按钮随 skill.submit 显隐）
+        onAction: () => q('#skill-submit')?.click(),
         icon: 'sparkles',
       }))
       return
@@ -117,10 +128,11 @@ export async function renderSkills(content, params, ctx) {
 
   // 待审批徽标：在途项计数（驳回不算待办），让审批人在市场页第一眼看到待办
   const updateReviewBadge = async () => {
-    const badge = $('#skill-review-count')
+    const badge = q('#skill-review-count')
     if (!badge) return
     try {
       const result = await api.get('/api/skills' + api.qs({ pending: 1 }))
+      if (isStale() || !badge.isConnected) return
       const actionable = (result.skills ?? []).filter((s) => s.status !== 'rejected').length
       badge.textContent = String(actionable)
       badge.style.display = actionable > 0 ? '' : 'none'
@@ -130,34 +142,35 @@ export async function renderSkills(content, params, ctx) {
   // 技能热力图：skill × 日 使用矩阵（usage 计量为主、历史下载流水回填）；无数据不占位
   api.get('/api/skills/usage-heatmap?days=30')
     .then((hm) => {
+      if (isStale()) return
       for (const s of hm.skills ?? []) heatState.byId.set(s.id, s.cells)
-      const heatmapHolder = $('#skill-heatmap')
+      const heatmapHolder = q('#skill-heatmap')
       if (hm.skills?.length && heatmapHolder) heatmapHolder.innerHTML = heatCard(hm)
       renderCards(lastSkills) // 热力数据到位后重绘卡片色深
     })
     .catch(() => undefined)
 
   // 分类 chipRow（全部 + 服务端分类）：后端固定返回标准 11 项在前、存量遗留分类附后
-  $('#skill-cats').appendChild(chipRow(
+  q('#skill-cats').appendChild(chipRow(
     [{ value: '', label: '全部' }, ...(data.categories ?? []).map((cat) => ({ value: cat, label: cat }))],
     state.cat,
     (value) => { state.cat = value; state.mode = 'market'; void refresh() },
   ))
 
-  $('#skill-q').oninput = debounce(() => { state.q = $('#skill-q').value.trim(); state.mode = 'market'; void refresh() }, 300)
-  $$('#skill-sort .segmented-item').forEach((el) => {
+  q('#skill-q').oninput = debounce(() => { state.q = q('#skill-q').value.trim(); state.mode = 'market'; void refresh() }, 300)
+  $$('#skill-sort .segmented-item', content).forEach((el) => {
     el.onclick = () => {
-      $$('#skill-sort .segmented-item').forEach((i) => i.classList.remove('active'))
+      $$('#skill-sort .segmented-item', content).forEach((i) => i.classList.remove('active'))
       el.classList.add('active')
       state.sort = el.dataset.sort
       void refresh()
     }
   })
-  $('#skill-mine').onclick = () => { state.mode = state.mode === 'mine' ? 'market' : 'mine'; void refresh() }
-  $('#skill-storage').onclick = () => openStorageModal()
-  const reviewBtn = $('#skill-review')
+  q('#skill-mine').onclick = () => { state.mode = state.mode === 'mine' ? 'market' : 'mine'; void refresh() }
+  q('#skill-storage').onclick = () => openStorageModal()
+  const reviewBtn = q('#skill-review')
   if (reviewBtn) reviewBtn.onclick = () => { state.mode = state.mode === 'review' ? 'market' : 'review'; void refresh() }
-  const submitBtn = $('#skill-submit')
+  const submitBtn = q('#skill-submit')
   if (submitBtn) submitBtn.onclick = () => openSubmitModal(ctx, refresh)
 
   await refresh()
@@ -398,7 +411,7 @@ function openSubmitModal(ctx, refresh) {
       </div>
       <div class="form-grid">
         ${field('名称', inputField('name'), { required: true })}
-        ${field('分类', selectField('category', ASSET_CATEGORIES.map((c) => ({ value: c, label: rqI18n.t(c) }))))}
+        ${field('分类', selectField('category', categorySelectOptions(rqI18n.t), { value: UNCATEGORIZED_LABEL }))}
         ${field('一句话简介', inputField('summary'), { full: true })}
         ${field('版本号', inputField('version', { value: '1.0.0' }))}
         ${field('标签（逗号分隔）', inputField('tags', { placeholder: '文档,自动化' }))}
@@ -464,7 +477,7 @@ function openEditModal(skill, ctx, refresh) {
       </div>
       <div class="form-grid">
         ${field('名称', inputField('name', { value: skill.name }), { required: true })}
-        ${field('分类', selectField('category', ASSET_CATEGORIES.map((c) => ({ value: c, label: rqI18n.t(c) })), { value: ASSET_CATEGORIES.includes(skill.category) ? skill.category : '其他' }))}
+        ${field('分类', selectField('category', categorySelectOptions(rqI18n.t), { value: categorySelectValue(skill.category) }))}
         ${field('作者 / 开发者名称', inputField('authorName', { value: skill.authorName }), { hint: '市场署名（列表与详情展示）；Skill 归属账号不变' })}
         ${field('一句话简介', inputField('summary', { value: skill.summary }), { full: true })}
         ${field('标签（逗号分隔）', inputField('tags', { value: (skill.tags ?? []).join(','), placeholder: '文档,自动化' }))}

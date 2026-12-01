@@ -41,6 +41,7 @@ tools:
   - panel_task_transition
   - panel_scene_diag
   - panel_widget_data
+  - panel_demo_import
   - panel_agent_invoke
   - panel_board_digest
   - panel_skill_invoke

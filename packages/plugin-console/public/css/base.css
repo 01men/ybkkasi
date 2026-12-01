@@ -904,21 +904,24 @@ textarea.form-control { height: auto; min-height: 88px; padding: 9px 12px; resiz
 
 /* ---------- 可搜索选择器（组织等长列表，UI-04） ---------- */
 .searchable-select { position: relative; }
+/* 菜单固定定位（B4）：位置 / 宽度 / 最大高度由 ui.js 按触发框实时计算（贴齐下方、放不下时向上翻转、
+   约束在视口内）。此前是 absolute，挂在弹窗体 / 抽屉体的 overflow-y:auto 里，窗口矮时菜单被裁切。 */
 .searchable-select-menu {
-  position: absolute; top: calc(100% + 4px); left: 0; right: 0; min-width: 280px;
+  position: fixed; min-width: 280px;
   background: var(--surface); border: 1px solid var(--border); border-radius: 10px;
   box-shadow: var(--shadow-l); z-index: 60; display: none; overflow: hidden;
 }
-.searchable-select.open .searchable-select-menu { display: block; }
+.searchable-select.open .searchable-select-menu { display: flex; flex-direction: column; }
 .searchable-select-search {
-  display: flex; align-items: center; gap: 6px; padding: 9px 12px;
+  flex: none; display: flex; align-items: center; gap: 6px; padding: 9px 12px;
   border-bottom: 1px solid var(--border); color: var(--text-4);
 }
 .searchable-select-search input {
   border: none; outline: none; flex: 1; font-size: var(--fs-13);
   background: transparent; color: var(--text-1);
 }
-.searchable-select-list { max-height: 240px; overflow-y: auto; padding: 5px; }
+/* 列表在菜单的弹性布局里占满剩余高度，超出由自身滚动（不再固定 240px，随可用空间伸缩） */
+.searchable-select-list { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 5px; }
 .searchable-select-group { font-size: var(--fs-11); font-weight: 600; color: var(--text-4); padding: 7px 8px 2px; }
 .searchable-select-item {
   padding: 7px 9px; border-radius: 7px; font-size: var(--fs-13); cursor: pointer;
@@ -956,7 +959,6 @@ textarea.form-control { height: auto; min-height: 88px; padding: 9px 12px; resiz
   font-size: var(--fs-13); font-family: inherit; background: transparent; color: var(--text-1);
 }
 .ms-input::placeholder { color: var(--text-4); }
-.multi-select .searchable-select-menu { max-width: 100%; }
 .ms-item-check { color: var(--brand-600); font-weight: 700; }
 
 /* ---------- 工作台：KPI 口径说明 + 事件流「详情」（UI-03/DEF-07） ---------- */

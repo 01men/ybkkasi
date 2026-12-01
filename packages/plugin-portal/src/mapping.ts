@@ -6,7 +6,7 @@
  *   - 门户字段契约变化时只改本文件（换来源/加字段），端点与事件留痕不受影响；
  *   - 全部为纯函数，空值一律回退空串（契约约定：不返回 null / 缺省字段）。
  */
-import type { ResourceEntity } from '../../platform-core/src/index.ts'
+import { normalizeAssetCategory, isUncategorized, DEFAULT_ASSET_CATEGORY, type ResourceEntity } from '../../platform-core/src/index.ts'
 import { t } from '../../platform-i18n/src/index.ts'
 
 // ---- 门户字段契约（api.md §4） ------------------------------------------------
@@ -58,7 +58,10 @@ export interface PortalTool {
 export interface PortalSkill {
   id: string
   name: string
+  /** 首个标签（真正的标签，不含分类名）；无标签为空串。 */
   tag: string
+  /** 业务域（B8）：归一后的平台标准分类（已翻译），与 /apps 的 tag 取值同一套口径，门户可跨端点按域聚合。 */
+  domain: string
   desc: string
   dept: string
   version: string
@@ -93,9 +96,9 @@ export interface PortalSkillSource {
 export interface PortalMappingContext {
   deptName: (orgId: string) => string
   skillName: (skillId: string) => string
-  /** 技能包公开下载地址（门户免鉴权下载端点）。 */
+  /** 技能包登录下载地址（api.md v1.1：须携带门户登录令牌）。 */
   skillDownloadUrl: (skillId: string) => string
-  /** 机密应用不出门户（PORTAL_HIDE_CONFIDENTIAL=1 开启，默认关闭）。 */
+  /** 机密级应用不出门户（默认开启；PORTAL_HIDE_CONFIDENTIAL=0 显式关闭，安全审查 P1-03）。 */
   hideConfidential: boolean
 }
 
@@ -112,6 +115,16 @@ const APP_TYPE_LABELS: Record<string, string> = {
   miniapp: '小程序',
   desktop: '桌面端',
   api: 'API',
+}
+
+/**
+ * 业务域标签（B8）：资产的 category 归一到平台标准口径并翻译。「其他」「未标注」不算有区分度的
+ * 业务域（前者混了无法归类的资产，后者是没填），返回空串让调用方回落到下一优先级。
+ */
+export function domainLabelOf(category: unknown): string {
+  const normalized = normalizeAssetCategory(category)
+  if (normalized === DEFAULT_ASSET_CATEGORY || isUncategorized(normalized)) return ''
+  return t(normalized)
 }
 
 /**
@@ -163,9 +176,15 @@ export function mapApps(entities: ResourceEntity[], mctx: PortalMappingContext):
     .filter((app) => !mctx.hideConfidential || app.attrs['dataClass'] !== 'confidential')
     .map((app) => {
       const typeLabel = APP_TYPE_LABELS[s(app.attrs['appType'])]
+      // B8：tag 取「业务域 > 发布渠道 > 形态」——此前渠道优先（绝大多数应用只登记一个渠道），
+      // 门户按 tag 筛选出来全是同一种，区分度低；业务域是平台各资产板块的统一分类口径
+      const tag = domainLabelOf(app.attrs['category'])
+        || s(tags(app.attrs['channels'])[0])
+        || (typeLabel !== undefined ? t(typeLabel) : '')
+        || s(app.attrs['appType'])
       return {
         id: app.id,
-        tag: s(tags(app.attrs['channels'])[0]) || (typeLabel !== undefined ? t(typeLabel) : '') || s(app.attrs['appType']),
+        tag,
         name: app.name,
         desc: s(app.attrs['description']),
         dept: mctx.deptName(app.orgId),
@@ -211,10 +230,13 @@ export function mapSkills(skills: PortalSkillSource[], mctx: PortalMappingContex
         .map((version) => String(version.publishedAt))
         .sort()
         .at(-1) ?? ''
+      const domain = domainLabelOf(skill.category)
       return {
         id: skill.id,
         name: skill.name,
-        tag: s(skill.category) || s(skill.tags[0]),
+        // B8：tag 只放真正的标签（不再回落取分类原值——遗留分类名/空值会直接漏到门户）；业务域单独出 domain
+        tag: s(skill.tags[0]),
+        domain,
         desc: s(skill.summary) || s(skill.description),
         dept: mctx.deptName(skill.orgId) || s(skill.authorName),
         version: s(skill.currentVersion),

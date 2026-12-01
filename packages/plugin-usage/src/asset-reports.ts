@@ -46,6 +46,9 @@ export interface AssetUsageReportRecord extends RecordBase {
   reporterName: string
   /** machine 且 refType=agent 时回填（经营侧按 Agent 归因）。 */
   agentId?: string
+  /** machine 时回填：提报机器凭证绑定的资源类型与 ID（agent / app，B11）。 */
+  resourceType?: 'agent' | 'app'
+  resourceId?: string
   /** human 代报时回填。 */
   userId?: string
 }
@@ -201,33 +204,43 @@ export function prepareAssetUsageReport(ctx: AssetUsageCheckCtx, input: AssetUsa
   if (caller.kind !== 'machine') {
     return { ...base, reporterType: 'human', reporterPrincipalId: caller.principalId, reporterName: caller.name, ...(caller.userId !== undefined ? { userId: caller.userId } : {}) }
   }
-  if (caller.refType !== 'agent' || !caller.refId) {
-    throw new AssetUsageError(403, 'NO_GRANT', t('机器主体（{refType}）暂不支持凭证提报：本能力面向 Agent 机器身份（refType=agent）', { refType: caller.refType ?? 'unknown' }))
+  // B11（2026-12-01）：Agent 与应用机器凭证均可提报——应用凭证默认 scopes 含 usage.write（直连消耗自推计量），
+  // 此前这里只认 refType=agent，应用持该权限点却一律 403，权限点形同虚设。
+  const resourceType = caller.refType === 'agent' || caller.refType === 'app' ? caller.refType : ''
+  if (!resourceType || !caller.refId) {
+    throw new AssetUsageError(403, 'NO_GRANT', t('机器主体（{refType}）暂不支持凭证提报：本能力面向 Agent 与应用的机器身份（refType=agent / app）', { refType: caller.refType ?? 'unknown' }))
   }
-  const agentId = caller.refId
+  const resourceId = caller.refId
   const granted = assetType === 'skill'
-    ? skillGranted(ctx, skillId!, agentId, caller.principalId)
-    : mcpGranted(ctx, mcpSlug!, agentId)
+    ? skillGranted(ctx, skillId!, resourceType, resourceId, caller.principalId)
+    : mcpGranted(ctx, mcpSlug!, resourceType, resourceId)
   if (!granted) {
-    throw new AssetUsageError(403, 'NO_GRANT', t('本 Agent 尚未获取该资产，使用凭证被拒：先完成获取（skill 走 install/download；MCP 走权限组绑定），再提报'))
+    throw new AssetUsageError(403, 'NO_GRANT', t('本 {kind} 尚未获取该资产，使用凭证被拒：先完成获取（skill 走 install/download；MCP 走权限组绑定），再提报', { kind: resourceType === 'app' ? t('应用') : 'Agent' }))
   }
-  return { ...base, reporterType: 'machine', reporterPrincipalId: caller.principalId, reporterName: caller.name, agentId }
+  return {
+    ...base, reporterType: 'machine', reporterPrincipalId: caller.principalId, reporterName: caller.name, resourceType, resourceId,
+    // agentId 保留给经营侧按 Agent 归因的既有读路径（应用主体不冒充 Agent）
+    ...(resourceType === 'agent' ? { agentId: resourceId } : {}),
+  }
 }
 
-/** skill 授权：install 依赖边（agent→skill）∪ download 流水（机器主体按 principalId 匹配）。 */
-function skillGranted(ctx: AssetUsageCheckCtx, skillId: string, agentId: string, principalId: string): boolean {
-  const installed = ctx.resourceCore.dependencies().all().some((edge) =>
-    edge.kind === 'skill' && edge.fromType === 'agent' && edge.fromId === agentId && edge.toId === skillId)
+/**
+ * skill 授权：install 依赖边（agent→skill；应用没有安装边，不适用）∪ download 流水（机器主体按 principalId 匹配，
+ * 应用凭证经 GET /api/skills/:id/package 取包即登记流水）。
+ */
+function skillGranted(ctx: AssetUsageCheckCtx, skillId: string, resourceType: 'agent' | 'app', resourceId: string, principalId: string): boolean {
+  const installed = resourceType === 'agent' && ctx.resourceCore.dependencies().all().some((edge) =>
+    edge.kind === 'skill' && edge.fromType === 'agent' && edge.fromId === resourceId && edge.toId === skillId)
   if (installed) return true
   return ctx.skillHub.downloads().all().some((record) => record.skillId === skillId && record.userId === principalId)
 }
 
-/** mcp 授权：与数据面同口径——存在权限组其 subjects 含该 agent 且 policies 覆盖目标服务。
+/** mcp 授权：与数据面同口径——存在权限组其 subjects 含该主体（agent / app）且 policies 覆盖目标服务。
  *  注意不读 attrs.mcpPermGroupIds（冗余展示字段，可与 subjects 漂移；网关判定也只认 subjects）。 */
-function mcpGranted(ctx: AssetUsageCheckCtx, slug: string, agentId: string): boolean {
+function mcpGranted(ctx: AssetUsageCheckCtx, slug: string, resourceType: 'agent' | 'app', resourceId: string): boolean {
   const service = ctx.mcpRegistry.services().all().find((item) => item.slug === slug)
   if (!service) return false
   return ctx.mcpRegistry.permGroups().all().some((group) =>
-    group.subjects.some((subject) => subject.type === 'agent' && subject.id === agentId)
+    group.subjects.some((subject) => subject.type === resourceType && subject.id === resourceId)
     && Object.keys(group.policies).includes(service.id))
 }

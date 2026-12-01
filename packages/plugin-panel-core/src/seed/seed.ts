@@ -7,7 +7,7 @@
  * 演示会话中的 Agent 卡片不预绑 agentRef（面板阵容的 agentRef 由管理员经 PUT /api/panel/:dept/agents
  * 绑定到真实 Agent 资产——运行时未绑定则诚实降级转人工，不造假回复）。
  */
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
@@ -37,6 +37,44 @@ function mapOps(labels: string[]): MessageCardOp[] {
 
 /** 演示组织主键（01门 装态无组织目录时的激活/计量归属，与 index.ts orgIdOf 兜底同值）。 */
 export const DEMO_ORG_ID = 'demo-org'
+
+/** 内置演示内容的部门切片（demo-content.json 的结构子集）。 */
+type DemoDept = {
+  kpis: Array<[string, string]>
+  agents: Array<{ n: string; d: string; icon: string; busy?: boolean }>
+  chans: Array<[string, number, boolean]>
+  widgets: Array<{ t: string; title: string; live?: boolean; rows: unknown[][] }>
+  msgs: DemoMsg[]
+}
+type DemoMsg = { t: string; n?: string; icon?: string; x: string; dd?: boolean | string; card?: { t: string; ops: string[] } }
+
+const DEMO_CONTENT_PATH = join(dirname(fileURLToPath(import.meta.url)), 'demo-content.json')
+
+/**
+ * 内置演示内容中某部门的看板配置（Agent 阵容 / KPI / widget）。启动期播种与运行期受控导入
+ * （PanelService.importDemoBoard）共用——来源徽标在此强制为 mock，调用方无法让演示数据冒充真实业务面。
+ * 内置内容不含该部门（或文件缺失）时返回 undefined。
+ */
+export function demoBoardOf(deptId: string): { agents: DeptAgent[]; kpis: DeptKpi[]; widgets: DeptWidget[] } | undefined {
+  if (!existsSync(DEMO_CONTENT_PATH)) return undefined
+  const content = (JSON.parse(readFileSync(DEMO_CONTENT_PATH, 'utf8')) as { depts: Record<string, DemoDept> }).depts[deptId]
+  if (!content) return undefined
+  return {
+    agents: content.agents.map((agent) => ({
+      name: agent.n, desc: agent.d, icon: agent.icon, ...(agent.busy ? { busy: true } : {}),
+    })),
+    kpis: content.kpis.map(([label, value]) => ({ label, value, source: 'mock' as const })),
+    widgets: content.widgets.map((widget, index) => ({
+      id: `w${index + 1}`,
+      type: widget.t as DeptWidget['type'],
+      title: widget.title,
+      ...(widget.live ? { live: true } : {}),
+      // 治理硬性 DoD：演示看板全部带「模拟数据」来源徽标，绝不冒充真实业务面
+      source: 'mock' as const,
+      rows: widget.rows,
+    })),
+  }
+}
 
 export function seedPanel(ctx: Context, panel: PanelService, autoDemo = false): void {
   const logger = ctx.logger('panel-seed')
@@ -140,16 +178,7 @@ function seedActivations(panel: PanelService, orgId: string): void {
 }
 
 function seedDemoContent(ctx: Context, panel: PanelService, logger: { info(msg: string): void; warn(msg: string): void }): void {
-  type DemoMsg = { t: string; n?: string; icon?: string; x: string; dd?: boolean | string; card?: { t: string; ops: string[] } }
-  type DemoDept = {
-    kpis: Array<[string, string]>
-    agents: Array<{ n: string; d: string; icon: string; busy?: boolean }>
-    chans: Array<[string, number, boolean]>
-    widgets: Array<{ t: string; title: string; live?: boolean; rows: unknown[][] }>
-    msgs: DemoMsg[]
-  }
-  const demoPath = join(dirname(fileURLToPath(import.meta.url)), 'demo-content.json')
-  const demo = JSON.parse(readFileSync(demoPath, 'utf8')) as { depts: Record<string, DemoDept> }
+  const demo = JSON.parse(readFileSync(DEMO_CONTENT_PATH, 'utf8')) as { depts: Record<string, DemoDept> }
 
   // 行业激活面幂等补齐（「有骨架无激活」中间态——如宿主强杀丢失部分持久层——也能恢复）
   const iam = ctx.reflect.get('iam', false) as any | undefined
@@ -163,20 +192,8 @@ function seedDemoContent(ctx: Context, panel: PanelService, logger: { info(msg: 
     const alreadySeeded = panel.channels().find((item) => item.dept === deptId).length > 0
 
     if (config.agents.length === 0 && config.kpis.length === 0) {
-      const agents: DeptAgent[] = content.agents.map((agent) => ({
-        name: agent.n, desc: agent.d, icon: agent.icon, ...(agent.busy ? { busy: true } : {}),
-      }))
-      const kpis: DeptKpi[] = content.kpis.map(([label, value]) => ({ label, value, source: 'mock' }))
-      const widgets: DeptWidget[] = content.widgets.map((widget, index) => ({
-        id: `w${index + 1}`,
-        type: widget.t as DeptWidget['type'],
-        title: widget.title,
-        ...(widget.live ? { live: true } : {}),
-        // 治理硬性 DoD：演示看板全部带「模拟数据」来源徽标，绝不冒充真实业务面
-        source: 'mock',
-        rows: widget.rows,
-      }))
-      panel.deptConfigs().update(config.id, { agents, kpis, widgets })
+      const board = demoBoardOf(deptId)
+      if (board) panel.deptConfigs().update(config.id, { agents: board.agents, kpis: board.kpis, widgets: board.widgets })
     }
 
     if (alreadySeeded) continue

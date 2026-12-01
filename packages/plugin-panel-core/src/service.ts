@@ -27,6 +27,7 @@ import type { SceneActivity, ScenegraphPack } from '../../platform-core/src/scen
 import { ACTIVITY_LABELS } from '../../platform-core/src/scenegraph.ts'
 import type { WorkforcePolicyRegistry } from '../../platform-core/src/workforce-port.ts'
 import type { SkillViewer } from '../../plugin-skillhub/src/index.ts'
+import { demoBoardOf } from './seed/seed.ts'
 import { newId } from '../../platform-core/src/ids.ts'
 import { resolvePanelModelGateway } from './llm-bridge.ts'
 import type { AuditLogRecord } from '../../plugin-audit/src/index.ts'
@@ -293,10 +294,47 @@ export class PanelService extends Service {
 
   // -- 部门与行业 ------------------------------------------------------------
 
+  /**
+   * 部门配置：按 id 精确匹配，其次按显示名（中文名）匹配。都未命中给出明确错误并列出可用部门——
+   * 此前只认 id，工具面传中文名时下游才抛出「xxx is undefined」这类 TypeError（B9）。
+   */
   dept(dept: string): DeptConfigRecord {
-    const config = this.deptConfigs().get(dept)
-    if (!config) throw new Error(`部门不存在：${dept}`)
+    const key = String(dept ?? '').trim()
+    const all = this.deptConfigs().all()
+    const config = all.find((item) => item.id === key) ?? all.find((item) => item.label === key)
+    if (!config) {
+      const available = all.map((item) => `${item.label}(${item.id})`).join('、') || '（无）'
+      throw new Error(`部门不存在：${key}（可用部门：${available}）`)
+    }
     return config
+  }
+
+  /**
+   * 受控导入内置演示看板（B9）：把 demo-content.json 中该部门的 Agent 阵容 / KPI / widget 整组写入部门配置。
+   * 演示内容此前只能在启动期对「空骨架部门」播种——已初始化的部门想看演示数据只能重启实例，且没有逐次审计。
+   *   - 整组覆盖：agents / kpis / widgets 三项整体替换（已绑定的 agentRef 一并清空）；
+   *   - 强制来源徽标：KPI 与 widget 一律 source='mock'（seed.demoBoardOf 内固化），不冒充真实业务面；
+   *   - 部门已有真实数据（Agent 绑定 / 非 mock 来源的 KPI·widget）时须 force 才覆盖；
+   *   - 每次导入落审计（panel.demo.import），含覆盖前规模。
+   */
+  importDemoBoard(deptRef: string, options: { force?: boolean; actorId: string; actorName: string; actorType: 'human' | 'machine' }): { dept: string; deptLabel: string; agents: number; kpis: number; widgets: number; overwritten: boolean } {
+    const dept = this.dept(deptRef)
+    const board = demoBoardOf(dept.id)
+    if (!board) {
+      throw new Error(`内置演示内容不含部门「${dept.label}」（${dept.id}）；可导入的部门：${this.deptConfigs().all().filter((item) => demoBoardOf(item.id)).map((item) => `${item.label}(${item.id})`).join('、') || '（无）'}`)
+    }
+    const hasRealData = dept.agents.some((agent) => agent.agentRef)
+      || [...dept.kpis, ...dept.widgets].some((item) => item.source !== 'mock')
+    if (hasRealData && options.force !== true) {
+      throw new Error(`部门「${dept.label}」已有真实看板数据（Agent 绑定或非模拟来源的 KPI / widget），整组覆盖会丢失它们；确认覆盖请传 force=true`)
+    }
+    this.deptConfigs().update(dept.id, { agents: board.agents, kpis: board.kpis, widgets: board.widgets })
+    this.auditSafe({
+      type: 'change', actorType: options.actorType, actorId: options.actorId, actorName: options.actorName,
+      action: 'panel.demo.import', resourceType: 'panel_dept', resourceId: dept.id, resourceName: dept.label, result: 'ok',
+      detail: `整组覆盖看板配置：agents=${board.agents.length} kpis=${board.kpis.length} widgets=${board.widgets.length}；覆盖前 agents=${dept.agents.length} kpis=${dept.kpis.length} widgets=${dept.widgets.length}${hasRealData ? '（force，覆盖了真实数据）' : ''}`,
+    })
+    return { dept: dept.id, deptLabel: dept.label, agents: board.agents.length, kpis: board.kpis.length, widgets: board.widgets.length, overwritten: hasRealData }
   }
 
   /** 计量/激活用的组织主键：登录人所属组织（org 树根归一由调用方保证存在）。 */

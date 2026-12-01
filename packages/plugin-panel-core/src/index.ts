@@ -1328,10 +1328,12 @@ export function apply(ctx: Context, config: PanelConfig = {}) {
     output: { schema: { type: 'object' }, render: renderJson },
     async execute(args, exec) {
       const input = args as { dept: string; channel_id?: string; text: string; sync_dingtalk?: boolean }
-      const channelId = input.channel_id || panel.channels().find((item) => item.dept === input.dept).at(0)?.id
-      if (!channelId) throw new Error(`部门 ${input.dept} 暂无频道`)
+      // B9：dept 支持 id 或中文名，未命中给出明确错误（此前直接拿入参查频道，未知部门抛的是 TypeError）
+      const dept = panel.dept(input.dept)
+      const channelId = input.channel_id || panel.channels().find((item) => item.dept === dept.id).at(0)?.id
+      if (!channelId) throw new Error(`部门「${dept.label}」暂无频道（先经 POST /api/panel/:dept/channels 建频道）`)
       const message = await panel.sendMessage({
-        dept: input.dept, channelId, senderType: 'human',
+        dept: dept.id, channelId, senderType: 'human',
         senderId: exec.principal?.userId, senderName: exec.principal?.name ?? '工具调用',
         text: input.text, ddSync: input.sync_dingtalk === true,
       })
@@ -1357,8 +1359,10 @@ export function apply(ctx: Context, config: PanelConfig = {}) {
     output: { schema: { type: 'object' }, render: renderJson },
     async execute(args, exec) {
       const input = args as { dept: string; title: string; detail?: string; lane?: TaskLane; scene_code?: string }
+      // B9：dept 支持 id 或中文名，落库统一用部门 id
+      const dept = panel.dept(input.dept)
       const task = panel.createTask({
-        dept: input.dept, title: input.title, ...(input.detail ? { detail: input.detail } : {}),
+        dept: dept.id, title: input.title, ...(input.detail ? { detail: input.detail } : {}),
         ...(input.lane ? { lane: input.lane } : {}), ...(input.scene_code ? { sceneCode: input.scene_code } : {}),
         createdBy: exec.principal?.userId ?? exec.principal?.principalId ?? 'tool',
       })
@@ -1395,8 +1399,10 @@ export function apply(ctx: Context, config: PanelConfig = {}) {
     output: { schema: { type: 'object' }, render: renderJson },
     async execute(args, exec) {
       const input = args as { dept: string; scene_code: string }
+      // B9：dept 支持 id 或中文名，未命中给出明确错误
+      const dept = panel.dept(input.dept)
       const result = await panel.diagnose({
-        dept: input.dept, sceneCode: input.scene_code,
+        dept: dept.id, sceneCode: input.scene_code,
         actorId: exec.principal?.userId ?? 'tool', actorName: exec.principal?.name ?? '工具调用',
       })
       return { messageId: result.message.id, taskId: result.task.id }
@@ -1405,19 +1411,51 @@ export function apply(ctx: Context, config: PanelConfig = {}) {
 
   ctx.tools.register({
     name: 'panel_widget_data',
-    description: '读取部门看板 widget 数据（含来源徽标与降级标记）',
+    description: '读取部门看板 widget 数据。返回 { dept, deptLabel, total, widgets, note? }：widgets 为带来源徽标与降级标记的 widget 列表；total=0 时 note 说明是「该 widget 未配置 / 无数据」还是「部门看板尚无数据」，模型据此区分空态与故障。dept 可传部门 id 或中文名。',
     permission: 'panel.read',
     parameters: {
       type: 'object',
-      properties: { dept: { type: 'string', description: '部门标识' }, widget_id: { type: 'string', description: 'widget id，缺省返回全部' } },
+      properties: { dept: { type: 'string', description: '部门标识（id 或中文名）' }, widget_id: { type: 'string', description: 'widget id，缺省返回全部' } },
       required: ['dept'],
     },
     output: { schema: { type: 'object' }, render: renderJson },
     async execute(args) {
       const input = args as { dept: string; widget_id?: string }
       const dept = panel.dept(input.dept)
-      const widgets = panel.board(dept)
-      return input.widget_id ? widgets.filter((widget) => widget.id === input.widget_id) : widgets
+      const widgets = input.widget_id ? panel.board(dept).filter((widget) => widget.id === input.widget_id) : panel.board(dept)
+      // B9：包一层信封——此前直接回数组，空态是 []，模型分不清「没配置这个 widget」「看板没数据」还是「查询出错」
+      let note: string | undefined
+      if (widgets.length === 0) {
+        note = input.widget_id
+          ? `widget「${input.widget_id}」未配置或当前无数据；不带 widget_id 查询可看该部门看板全部可用 widget`
+          : '该部门看板当前没有可用 widget 数据（尚未配置 widget，或数据源全部降级）'
+      }
+      return { dept: dept.id, deptLabel: dept.label, total: widgets.length, widgets, ...(note ? { note } : {}) }
+    },
+  })
+
+  ctx.tools.register({
+    name: 'panel_demo_import',
+    description: '把内置演示看板（Agent 阵容 / KPI / widget）导入指定部门面板，无需重启实例。整组覆盖该部门现有看板配置（已绑定的 agentRef 会清空）；KPI 与 widget 一律带「模拟数据」来源徽标；每次导入落审计。部门已有真实数据（Agent 绑定或非模拟来源）时须 force=true 才覆盖。dept 可传部门 id 或中文名。',
+    permission: 'panel.config.write',
+    parameters: {
+      type: 'object',
+      properties: {
+        dept: { type: 'string', description: '部门标识（id 或中文名）' },
+        force: { type: 'boolean', description: '部门已有真实看板数据时是否仍整组覆盖，缺省 false' },
+      },
+      required: ['dept'],
+    },
+    output: { schema: { type: 'object' }, render: renderJson },
+    async execute(args, exec) {
+      const input = args as { dept: string; force?: boolean }
+      const principal = exec.principal
+      return panel.importDemoBoard(input.dept, {
+        ...(input.force === true ? { force: true } : {}),
+        actorId: principal?.userId ?? principal?.principalId ?? 'tool',
+        actorName: principal?.name ?? '工具调用',
+        actorType: principal?.kind === 'human' ? 'human' : 'machine',
+      })
     },
   })
 

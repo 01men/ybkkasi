@@ -214,6 +214,23 @@ interface NasIdentityBindingLike {
   bySession?: Map<string, string>
 }
 
+/**
+ * 可选服务软读：独立宿主与 dsh 宿主两形态下 identityBinding 的有无不同（后者由 plugin-dsh-bridge
+ * 直挂提供，本插件不声明 inject 以免自提供自依赖）。cordis 对未注入服务的属性读取会抛错，
+ * 可选链挡不住——此前这里的裸读取让全部 nas_fs_* 工具在独立宿主下一调用即失败
+ * （"cannot get property identityBinding without inject"，B2 实测确认）。
+ * 两形态缺席一律 undefined = 按 exec.principal 身份执行（独立形态的既有口径）。
+ */
+function softIdentityBinding(ctx?: Context): NasIdentityBindingLike | undefined {
+  try {
+    const reflect = (ctx as { reflect?: { get(name: string, strict?: boolean): unknown } } | undefined)?.reflect
+    if (typeof reflect?.get === 'function') return reflect.get('identityBinding', false) as NasIdentityBindingLike | undefined
+    return (ctx as Record<string, unknown> | undefined)?.identityBinding as NasIdentityBindingLike | undefined
+  } catch {
+    return undefined
+  }
+}
+
 function actorOf(
   args: Record<string, unknown>,
   exec: NasExecContext,
@@ -222,7 +239,7 @@ function actorOf(
   void args
   // dsh 宿主形态（plugin-dsh-bridge 装配）：平台身份绑定优先——但只认「当前会话的显式绑定」。
   // 独立形态无 identityBinding 服务，行为不变（exec.principal 机器身份）。
-  const binding = (ctx as { identityBinding?: NasIdentityBindingLike } | undefined)?.identityBinding
+  const binding = softIdentityBinding(ctx)
   if (binding) {
     const sessionId = exec.agent?.session?.id
     if (typeof sessionId !== 'string' || sessionId === '') {

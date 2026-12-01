@@ -20,7 +20,6 @@ import type { HttpExchange } from '../../platform-core/src/index.ts'
 import { createRestGate } from '../../platform-core/src/index.ts'
 import { PlatformEvents, newId, type Collection, type RecordBase } from '../../platform-core/src/index.ts'
 import { t } from '../../platform-i18n/src/index.ts'
-import type { AuditLogRecord } from '../../plugin-audit/src/index.ts'
 
 // ---------------------------------------------------------------------------
 // 记录模型
@@ -390,8 +389,8 @@ export function apply(ctx: Context) {
   const flow = new FlowService(ctx)
   const http = ctx.httpServer
 
-  // R5 收敛：caller/requirePermission/guarded/body/actorOf 统一引 platform-core 共享实现（单点修复、单点审计）
-  const { caller, requirePermission, guarded, body, actorOf } = createRestGate(ctx)
+  // R5 收敛：caller/requirePermission/guarded/body/actorOf/changeLog 统一引 platform-core 共享实现（单点修复、单点审计）
+  const { caller, requirePermission, guarded, body, actorOf, changeLog } = createRestGate(ctx)
   /**
    * 场景级授权执行点（QA A-01）：checkScene 此前全平台唯一调用方是自查端点——
    * 自查判 deny 实际动作仍 200。场景已配置策略时（判定非 default）本守卫强制裁决：
@@ -411,20 +410,9 @@ export function apply(ctx: Context) {
     exchange.fail(403, 'FORBIDDEN', t('场景授权拒绝（{scene} · {action}）：{reason}', { scene: sceneCode, action, reason: decision.reason }))
     return false
   }
-  /** 审计留痕（audit 缺席时静默跳过——dsh-bridge softRead 同款防御）。 */
-  const auditSafe = (entry: Omit<AuditLogRecord, 'id' | 'createdAt' | 'updatedAt'>): void => {
-    try {
-      ctx.audit?.record(entry)
-    } catch { /* 审计面独立降级 */ }
-  }
-  const changeLog = (exchange: HttpExchange, action: string, resourceName: string, detail = ''): void => {
-    const info = caller(exchange)
-    auditSafe({
-      type: 'change', actorType: info.kind === 'human' ? 'human' : 'machine',
-      actorId: info.userId ?? info.principalId, actorName: info.name,
-      action, resourceType: 'flow', resourceId: exchange.params['id'] ?? '', resourceName, result: 'ok', detail,
-    })
-  }
+  // B1（2026-12-01）：变更审计改用共享 changeLog（本插件已注入 audit，缺审计时快速失败）。
+  // 此前这里自备了一个「audit 缺席即跳过」的 auditSafe，而 audit 并未注入——cordis 对未注入
+  // 服务的属性读取会抛错，可选链挡不住，异常被吞，事务流域的 change 审计从不落库。
 
   // -- 模板库（3-2） ----------------------------------------------------------
   guarded('GET', '/api/flow/templates', 'flow.read', (exchange) => ({
@@ -434,13 +422,13 @@ export function apply(ctx: Context) {
   guarded('PUT', '/api/flow/templates', 'flow.admin', (exchange) => {
     const input = body<{ code: string; name: string; sceneCode?: string; description?: string; steps: FlowTemplateStep[]; slaMinutes?: number; contextPack?: Record<string, unknown> }>(exchange)
     const template = flow.upsertTemplate({ ...input, createdBy: actorOf(exchange) })
-    changeLog(exchange, 'flow.template.upsert', template.name, `${template.steps.length} 步`)
+    changeLog(exchange, 'flow.template.upsert', 'flow_template', template.code, template.name, `${template.steps.length} 步`)
     return template
   })
 
   guarded('DELETE', '/api/flow/templates/:code', 'flow.admin', (exchange) => {
     const result = flow.deleteTemplate(exchange.params['code']!)
-    changeLog(exchange, 'flow.template.delete', exchange.params['code'] ?? '', '')
+    changeLog(exchange, 'flow.template.delete', 'flow_template', exchange.params['code'] ?? '', exchange.params['code'] ?? '')
     return result
   })
 
@@ -463,11 +451,13 @@ export function apply(ctx: Context) {
       ...input,
       createdBy: actorOf(exchange),
     })
-    auditSafe({
-      type: 'change', actorType: info.kind === 'human' ? 'human' : 'machine', actorId: created.createdBy, actorName: info.name,
+    // 与其余写路由同口径的变更审计（actor 取令牌身份；场景码随记录留痕）
+    ctx.audit.record({
+      type: 'change', actorType: info.kind === 'human' ? 'human' : 'machine', actorId: info.userId ?? info.principalId, actorName: info.name,
       action: 'flow.create', resourceType: 'flow', resourceId: created.id, resourceName: created.name, result: 'ok',
       detail: `steps=${created.steps.length}${input.templateCode ? ` 模板=${input.templateCode}` : ''}`,
       ...(input.sceneCode ? { sceneCode: input.sceneCode } : {}),
+      ...(info.actChain.length > 0 ? { actChain: info.actChain } : {}),
     })
     return created
   })
@@ -488,7 +478,7 @@ export function apply(ctx: Context) {
     const target = flow.getFlow(exchange.params['id']!)
     if (target && !sceneGuard(exchange, target.sceneCode, 'flow.step.transition')) return
     const result = flow.stepTransition(exchange.params['id']!, exchange.params['key']!, action, actorOf(exchange), input.note)
-    changeLog(exchange, `flow.step.${action}`, result.flow.name, `${exchange.params['key']}→${STEP_TRANSITIONS[action].to}${input.note ? `（${input.note}）` : ''}`)
+    changeLog(exchange, `flow.step.${action}`, 'flow', result.flow.id, result.flow.name, `${exchange.params['key']}→${STEP_TRANSITIONS[action].to}${input.note ? `（${input.note}）` : ''}`)
     return result
   })
 
@@ -498,7 +488,7 @@ export function apply(ctx: Context) {
     const target = flow.getFlow(exchange.params['id']!)
     if (target && !sceneGuard(exchange, target.sceneCode, 'flow.cancel')) return
     const cancelled = flow.cancelFlow(exchange.params['id']!, actorOf(exchange), input.note)
-    changeLog(exchange, 'flow.cancel', cancelled.name, input.note ?? '')
+    changeLog(exchange, 'flow.cancel', 'flow', cancelled.id, cancelled.name, input.note ?? '')
     return cancelled
   })
 }
@@ -510,4 +500,4 @@ declare module '@deepseek-ai/cordis' {
 }
 
 export const name = 'flow-core'
-export const inject = ['httpServer', 'opsStorage', 'platformBus', 'iam']
+export const inject = ['httpServer', 'opsStorage', 'platformBus', 'iam', 'audit']

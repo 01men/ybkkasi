@@ -1,106 +1,92 @@
 #!/usr/bin/env node
 /**
- * 资产分类对齐迁移（2026-10-28 各资产板块标签分类统一）：
- * 把 skill~skills.json 里遗留分类（办公提效/研发效能/通用/合作方·…等）对齐到平台
- * 标准 11 项（财务/行政/人事/销售/运营/战略/生产/研发/质量/制造/其他），
- * 原分类值保留进 tags（不丢信息）。
+ * 资产分类对齐迁移（2026-10-28 各资产板块标签分类统一；2026-12-01 B6/B7 改造）：
+ * 把 skill~skills.json 里的分类对齐到平台标准口径，原分类值留痕到 legacyTags。
  *
- * 口径与 platform-core/src/taxonomy.ts 的 alignAssetCategory 一致（此处内联同表，
- * 因运行脚本为纯 Node 无法直接 import TS；改表时两处同步）。
+ *   - 分类归一：遗留值（办公提效/研发效能/通用/合作方·…等）→ 标准 11 项（财务/行政/…/其他）；
+ *     完全没给分类的记录补「未标注」（与「其他」区分开）。
+ *   - 留痕：非标准的原分类值写入 legacyTags（不再作为标签混进 tags）。
+ *   - 标签清理：早先的迁移把旧分类名塞进了 tags，本次把它们挪到 legacyTags，tags 只留真正的标签。
+ *   - MCP 服务：存量记录无 category 字段的补「未标注」（记录显式化，读侧不再依赖兜底）。
  *
- * 用法：node scripts/align-asset-categories.mjs [dataDir ...]（缺省 data data-demo）
- * 幂等：已是标准分类的记录原样跳过；重复执行无副作用。
+ * 词表单一事实源（B7）：标准类目、遗留对齐表与归一函数直接 import
+ * packages/platform-core/src/taxonomy.ts（Node 原生 strip-types），本脚本不再内联复制。
+ *
+ * 用法：npm run align:categories [-- dataDir ...]（缺省 data data-demo）
+ * 幂等：已对齐的记录原样跳过；重复执行无副作用。
+ *
+ * 注意：只处理 JSON 集合文件。PLATFORM_STORAGE=sqlite 的部署请先停服，用
+ * `node scripts/storage-export.mjs --data <dir>` 导出、迁移、再回填，或直接在 SQLite 中按同口径更新。
  */
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import {
+  ASSET_CATEGORIES, UNCATEGORIZED_LABEL,
+  isSettledCategory, isLegacyCategoryLabel, normalizeAssetCategory,
+} from '../packages/platform-core/src/taxonomy.ts'
 
-const ASSET_CATEGORIES = ['财务', '行政', '人事', '销售', '运营', '战略', '生产', '研发', '质量', '制造', '其他']
-
-const LEGACY_CATEGORY_MAP = {
-  // 旧 Skill 市场内置分类
-  '办公提效': '行政',
-  '研发效能': '研发',
-  '客户服务': '销售',
-  '数据分析': '运营',
-  '人事行政': '人事',
-  '市场情报': '销售',
-  '法务合规': '行政',
-  '通用': '其他',
-  // 外部 Skill 目录导入分类
-  '人力资源': '人事',
-  'HR': '人事',
-  '组织建设': '人事',
-  '法务': '行政',
-  '合规': '行政',
-  '效率': '行政',
-  '办公': '行政',
-  '市场': '销售',
-  '营销': '销售',
-  '客户支持': '销售',
-  '客服': '销售',
-  '数据': '运营',
-  '经营分析': '运营',
-  '产品管理': '研发',
-  '产品': '研发',
-  '设计': '研发',
-  '工程': '研发',
-  '技术': '研发',
-  '生物研究': '研发',
-  '科研': '研发',
-  '质检': '质量',
-  '品控': '质量',
-  '供应链': '生产',
-  '采购': '生产',
-  '企业检索': '其他',
-  '插件管理': '其他',
-  'PDF 工具': '其他',
-  '小微企业': '其他',
-  '会计': '财务',
-  '税务': '财务',
-}
-
-/** 与 normalizeAssetCategory 同口径：标准值原样；遗留值查表；合作方前缀/未知值落「其他」。 */
-function normalizeCategory(raw) {
-  const text = String(raw ?? '').trim()
-  if (!text) return '其他'
-  if (ASSET_CATEGORIES.includes(text)) return text
-  if (LEGACY_CATEGORY_MAP[text]) return LEGACY_CATEGORY_MAP[text]
-  if (text.startsWith('合作方')) return '其他'
-  return '其他'
+function readRecords(file) {
+  const payload = JSON.parse(readFileSync(file, 'utf8'))
+  const records = Array.isArray(payload) ? payload : payload.items
+  return Array.isArray(records) ? { payload, records } : null
 }
 
 function alignSkillsFile(file) {
-  const raw = readFileSync(file, 'utf8')
-  const payload = JSON.parse(raw)
-  const records = Array.isArray(payload) ? payload : payload.items
-  if (!Array.isArray(records)) {
+  let parsed
+  try {
+    parsed = readRecords(file)
+  } catch {
+    console.log(`  跳过 ${file}（不是合法 JSON）`)
+    return
+  }
+  if (!parsed) {
     console.log(`  跳过 ${file}（非记录数组）`)
     return
   }
-  let changed = 0
+  const { payload, records } = parsed
   const mappingSeen = new Map()
+  let recategorized = 0
+  let uncategorized = 0
+  let legacyMarked = 0
+  let tagsMoved = 0
   for (const record of records) {
     const original = String(record.category ?? '').trim()
-    const next = normalizeCategory(original)
-    if (original && original !== next) {
-      mappingSeen.set(original, next)
+    const next = normalizeAssetCategory(original)
+    if (original !== next) {
       record.category = next
-      const tags = Array.isArray(record.tags) ? record.tags : []
-      if (!tags.includes(original)) tags.push(original)
-      record.tags = tags
-      changed++
+      if (original) {
+        mappingSeen.set(original, next)
+        recategorized++
+      } else {
+        uncategorized++
+      }
     }
+    // 原分类非标准 → 留痕到 legacyTags
+    const legacy = new Set(Array.isArray(record.legacyTags) ? record.legacyTags : [])
+    if (original && !isSettledCategory(original) && !legacy.has(original)) {
+      legacy.add(original)
+      legacyMarked++
+    }
+    // 早先迁移塞进 tags 的旧分类名 → 挪到 legacyTags
+    const tags = Array.isArray(record.tags) ? record.tags : []
+    const kept = tags.filter((tag) => {
+      if (!isLegacyCategoryLabel(tag)) return true
+      legacy.add(String(tag).trim())
+      tagsMoved++
+      return false
+    })
+    if (kept.length !== tags.length) record.tags = kept
+    if (legacy.size > 0) record.legacyTags = [...legacy]
   }
-  if (changed > 0) {
-    writeFileSync(file, JSON.stringify(payload, null, 2) + '\n')
-  }
-  console.log(`  ${file}：对齐 ${changed}/${records.length} 条`)
+  const changed = recategorized + uncategorized + legacyMarked + tagsMoved
+  if (changed > 0) writeFileSync(file, JSON.stringify(payload, null, 2) + '\n')
+  console.log(`  ${file}：共 ${records.length} 条 · 分类归一 ${recategorized} · 补「未标注」${uncategorized} · 留痕 legacyTags ${legacyMarked} · 标签清理 ${tagsMoved}`)
   for (const [from, to] of [...mappingSeen.entries()].sort()) console.log(`    ${from} → ${to}`)
 }
 
 const dirs = process.argv.slice(2).length ? process.argv.slice(2) : ['data', 'data-demo']
 for (const dir of dirs) {
-  // Skill：遗留分类 → 标准分类（原值保留进 tags）
+  // Skill：分类归一 + 原值留痕 legacyTags + 标签区清理
   const file = join(resolve(dir), 'skill~skills.json')
   try {
     readFileSync(file)
@@ -110,24 +96,27 @@ for (const dir of dirs) {
   }
   alignSkillsFile(file)
 
-  // MCP 服务：存量记录无 category 字段 → 补「其他」（记录显式化，读侧不再依赖兜底）
+  // MCP 服务：存量记录无 category 字段 → 补「未标注」（记录显式化，读侧不再依赖兜底）
   const mcpFile = join(resolve(dir), 'mcp~services.json')
+  let mcp
   try {
-    const payload = JSON.parse(readFileSync(mcpFile, 'utf8'))
-    const records = Array.isArray(payload) ? payload : payload.items
-    if (Array.isArray(records)) {
-      let patched = 0
-      for (const record of records) {
-        if (record.category === undefined) {
-          record.category = normalizeCategory(record.category)
-          patched++
-        }
-      }
-      if (patched > 0) writeFileSync(mcpFile, JSON.stringify(payload, null, 2) + '\n')
-      console.log(`  ${mcpFile}：补缺省分类 ${patched}/${records.length} 条`)
-    }
+    mcp = readRecords(mcpFile)
   } catch {
-    console.log(`  跳过 ${mcpFile}（不存在或非 JSON）`)
+    mcp = null
   }
+  if (!mcp) {
+    console.log(`  跳过 ${mcpFile}（不存在或非记录数组）`)
+    continue
+  }
+  let patched = 0
+  for (const record of mcp.records) {
+    const next = normalizeAssetCategory(record.category)
+    if (String(record.category ?? '').trim() !== next) {
+      record.category = next
+      patched++
+    }
+  }
+  if (patched > 0) writeFileSync(mcpFile, JSON.stringify(mcp.payload, null, 2) + '\n')
+  console.log(`  ${mcpFile}：分类归一/补缺省 ${patched}/${mcp.records.length} 条`)
 }
 console.log('分类对齐迁移完成。')

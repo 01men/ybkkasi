@@ -2888,8 +2888,11 @@ try {
   const editEmptyAuthor = await api('PATCH', `/api/skills/${skillId}`, { token: dev, body: { authorName: '  ' } })
   check('编辑校验：作者名称不可为空白', !editEmptyAuthor.ok)
   const editByAdmin = await api('PATCH', `/api/skills/${skillId}`, { token: admin, body: { category: '研发效能' } })
-  // 2026-10-28 分类统一：「研发效能」为遗留值，写入侧对齐标准分类「研发」，原值保留进 tags（platform-core taxonomy）
-  check('管理员（skill.publish）可编辑任意 Skill 信息', editByAdmin.ok && editByAdmin.data.category === '研发' && (editByAdmin.data.tags ?? []).includes('研发效能'))
+  // 2026-10-28 分类统一：「研发效能」为遗留值，写入侧对齐标准分类「研发」。
+  // B6（2026-12-01）：原值留痕到 legacyTags，不再作为标签混进 tags（标签区只放真正的标签）。
+  check('管理员（skill.publish）可编辑任意 Skill 信息（遗留分类对齐 + 原值留痕到 legacyTags）',
+    editByAdmin.ok && editByAdmin.data.category === '研发' && (editByAdmin.data.legacyTags ?? []).includes('研发效能') && !(editByAdmin.data.tags ?? []).includes('研发效能'),
+    JSON.stringify({ category: editByAdmin.data?.category, tags: editByAdmin.data?.tags, legacyTags: editByAdmin.data?.legacyTags }))
   const editEmptyName = await api('PATCH', `/api/skills/${skillId}`, { token: dev, body: { name: '   ' } })
   check('编辑校验：名称不可为空白', !editEmptyName.ok)
 
@@ -5709,7 +5712,9 @@ try {
     headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'selftest', version: '1.0' } } }),
   })
-  check('initialize 返回 serverInfo/capabilities + 会话头', mcpInit.status === 200 && jsonBody(mcpInit).result?.serverInfo?.name === 'dsh-ops-platform' && typeof mcpInit.headers['mcp-session-id'] === 'string')
+  // B10：/mcp 服务标识与个人接入令牌配置键同源（platform-core MCP_SERVER_NAME，此前一个叫 dsh-ops-platform、一个叫 ybk-aios）
+  check('initialize 返回 serverInfo/capabilities + 会话头', mcpInit.status === 200 && jsonBody(mcpInit).result?.serverInfo?.name === platformCore.MCP_SERVER_NAME && typeof mcpInit.headers['mcp-session-id'] === 'string',
+    JSON.stringify({ name: jsonBody(mcpInit).result?.serverInfo?.name, expected: platformCore.MCP_SERVER_NAME }))
   const mcpNotify = await rawReq('POST', '/mcp', {
     headers: { 'content-type': 'application/json', authorization: `Bearer ${admin}` },
     body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
@@ -9944,6 +9949,209 @@ try {
     check('组合权限标注：两条 transition 路由矩阵声明双权限点',
       patAgentTr?.permission === 'agent.approve,agent.offline' && patAppTr?.permission === 'app.write,app.offline',
       `${patAgentTr?.permission} / ${patAppTr?.permission}`)
+  }
+
+  // ================================================================ 优化清单 B 类回归（2026-12-01）
+  // 每条断言对应清单的一项：B1 事务流审计 / B2 NAS 文件工具 / B3 列表轻量 / B6-B7 词表 / B8 门户字段 /
+  // B9 面板 / B10 服务标识 / B11 应用计量 / B12 权限逗号任一。必须放在 T-24 段之前——主实例在那里被主动停止，其后的 W2 段是纯进程内测试（不占端口）。放在这里时顶层夹具（nasId 等）
+  // 均已就绪，且本段新增的数据不影响前面各段的数量类断言。
+  section('优化清单 B 类回归（B1 事务流审计 / B2 NAS 工具 / B3 列表轻量 / B6-B7 词表 / B8 门户 / B9 面板 / B10 标识 / B11 计量 / B12 权限）')
+  {
+    const { execFileSync } = await import('node:child_process')
+    const clip = (value, n = 240) => (JSON.stringify(value) ?? '').slice(0, n)
+    const toolRun = async (token, name, args) => {
+      const res = await api('POST', '/api/tools/execute', { token, body: { name, args } })
+      return { status: res.status, error: res.error, isError: res.data?.isError, value: res.data?.value, text: JSON.stringify(res.data?.error ?? res.data?.content ?? '') }
+    }
+    const bRoles = (await api('GET', '/api/iam/roles', { token: admin })).data.roles ?? []
+    const bRole = (code) => bRoles.find((r) => r.code === code)
+    const bOrg = (await api('POST', '/api/iam/orgs', { token: admin, body: { name: 'B类回归部门' } })).data
+    const bAccount = async (username, displayName, roleCode) => {
+      await api('POST', '/api/iam/users', { token: admin, body: { username, displayName, orgId: bOrg.id, password: 'Bsec@2026', roleIds: [bRole(roleCode).id] } })
+      const login = await api('POST', '/api/auth/login', { body: { username, password: 'Bsec@2026' } })
+      return { token: login.data?.token, id: login.data?.user?.id }
+    }
+    const bDev = await bAccount('bsecdev', 'B类开发者', 'developer')
+    const bMember = await bAccount('bsecmember', 'B类成员', 'member')
+    // 组织管理员：内置角色里唯一持 panel.config.write 的非超管角色
+    const bOrgAdmin = (await api('POST', '/api/auth/login', { body: { username: 'hr', password: 'Ybk@2026' } })).data?.token
+    check('B 类回归：夹具就绪（开发者 / 普通成员 / 组织管理员）', Boolean(bDev.token && bMember.token && bOrgAdmin), clip({ dev: Boolean(bDev.token), member: Boolean(bMember.token), orgAdmin: Boolean(bOrgAdmin) }))
+
+    // -- B12：权限点逗号任一 ------------------------------------------------------
+    check('B12：permissionPointAllows 支持逗号任一（各项再走蕴含表；空白项忽略）',
+      platformCore.permissionPointAllows(['agent.offline'], 'agent.approve,agent.offline') === true
+      && platformCore.permissionPointAllows(['agent.approve'], 'agent.approve,agent.offline') === true
+      && platformCore.permissionPointAllows(['agent.read'], 'agent.approve,agent.offline') === false
+      && platformCore.permissionPointAllows(['console.login'], 'console.read,agent.approve') === true
+      && platformCore.permissionPointAllows(['agent.read'], ' agent.approve , ') === false)
+    const apiJs = readFileSync(join(process.cwd(), 'packages/plugin-console/public/js/api.js'), 'utf8')
+    check('B12：前端 session.can 与后端同口径（逗号任一 + console.read 蕴含镜像）', /split\(','\)/.test(apiJs) && apiJs.includes("candidate === 'console.read'"))
+
+    // -- B10：MCP 服务标识单一事实源 ----------------------------------------------
+    const bPat = await api('POST', '/api/authn/mcp-tokens', { token: bDev.token, body: { label: 'B10 标识一致性' } })
+    check('B10：个人接入令牌配置键与 /mcp serverInfo.name 同源（platform-core MCP_SERVER_NAME）',
+      bPat.ok && Object.keys(bPat.data.config.mcpServers)[0] === platformCore.MCP_SERVER_NAME && bPat.data.config.mcpServers[platformCore.MCP_SERVER_NAME].url.endsWith('/mcp'),
+      clip(bPat.data?.config ?? bPat.error))
+    if (bPat.ok) await api('DELETE', `/api/authn/mcp-tokens/${bPat.data.jti}`, { token: bDev.token })
+
+    // -- B6/B7：词表单一事实源与分类 / 标签归一 ------------------------------------
+    const tax = platformCore
+    check('B7：空值归一为「未标注」且再次归一保持原样；未知值落「其他」；遗留值查表',
+      tax.normalizeAssetCategory('') === tax.UNCATEGORIZED_LABEL && tax.normalizeAssetCategory(undefined) === tax.UNCATEGORIZED_LABEL
+      && tax.normalizeAssetCategory(tax.UNCATEGORIZED_LABEL) === tax.UNCATEGORIZED_LABEL
+      && tax.normalizeAssetCategory('未知自定义') === '其他' && tax.normalizeAssetCategory('办公提效') === '行政' && tax.normalizeAssetCategory('研发') === '研发')
+    const bAligned = tax.alignAssetCategory('办公提效', ['文档'])
+    check('B6：alignAssetCategory 不再把非标准分类名塞回 tags，原值经 legacy 留痕',
+      bAligned.category === '行政' && JSON.stringify(bAligned.tags) === JSON.stringify(['文档']) && bAligned.legacy === '办公提效'
+      && tax.alignAssetCategory('研发', ['a']).legacy === undefined)
+    check('B7：筛选条顺序 = 标准 11 项 → 未标注（仅当数据里存在）→ 遗留值',
+      JSON.stringify(tax.withLegacyCategories(['研发', '未标注', '旧值', '研发'])) === JSON.stringify([...tax.ASSET_CATEGORIES, '未标注', '旧值'])
+      && JSON.stringify(tax.withLegacyCategories(['研发'])) === JSON.stringify([...tax.ASSET_CATEGORIES]))
+    const taxonomyJs = readFileSync(join(process.cwd(), 'packages/plugin-console/public/js/taxonomy.js'), 'utf8')
+    const { runInNewContext } = await import('node:vm')
+    const frontendCategories = runInNewContext(`(${taxonomyJs.match(/export const ASSET_CATEGORIES = (\[[^\]]+\])/)?.[1] ?? '[]'})`)
+    check('B7：前端 taxonomy.js 词表副本与后端 ASSET_CATEGORIES 逐项一致（同序同值）', JSON.stringify(frontendCategories) === JSON.stringify(tax.ASSET_CATEGORIES))
+    const alignScript = readFileSync(join(process.cwd(), 'scripts/align-asset-categories.mjs'), 'utf8')
+    check('B7：迁移脚本直接 import 词表底座，不再内联复制（单一事实源）', alignScript.includes("from '../packages/platform-core/src/taxonomy.ts'") && !alignScript.includes('const LEGACY_CATEGORY_MAP = {'))
+    // 迁移脚本行为（临时目录）：遗留值归一 + 留痕 + 标签清理 + 幂等
+    const bAlignDir = join(DATA_DIR, 'b-align-categories')
+    await rm(bAlignDir, { recursive: true, force: true }).catch(() => {})
+    await mkdir(bAlignDir, { recursive: true })
+    writeFileSync(join(bAlignDir, 'skill~skills.json'), JSON.stringify({ items: [{ id: 's1', category: '办公提效', tags: ['文档', '办公提效'] }, { id: 's2', category: '', tags: ['x'] }, { id: 's3', category: '研发', tags: ['a'] }] }))
+    const runAlign = () => execFileSync(process.execPath, ['--experimental-strip-types', 'scripts/align-asset-categories.mjs', bAlignDir], { cwd: process.cwd(), encoding: 'utf8' })
+    runAlign()
+    const bMigrated = JSON.parse(readFileSync(join(bAlignDir, 'skill~skills.json'), 'utf8')).items
+    check('B6：迁移脚本——遗留分类归一、原值挪到 legacyTags、标签区清理、空值补「未标注」',
+      bMigrated[0].category === '行政' && JSON.stringify(bMigrated[0].tags) === JSON.stringify(['文档']) && JSON.stringify(bMigrated[0].legacyTags) === JSON.stringify(['办公提效'])
+      && bMigrated[1].category === '未标注' && bMigrated[2].category === '研发' && bMigrated[2].legacyTags === undefined, JSON.stringify(bMigrated))
+    check('B6：迁移脚本幂等（第二次运行零变更）', /分类归一 0 · 补「未标注」0 · 留痕 legacyTags 0 · 标签清理 0/.test(runAlign()))
+    await rm(bAlignDir, { recursive: true, force: true }).catch(() => {})
+    // Skill 三条写入口（创建 / 追加版本 / 编辑）与搜索的归一
+    const bSkillText = (title, step) => `# ${title}\n\n## 何时使用\n验证 B 类词表归一：${step}。\n\n## 步骤\n1. ${step}\n2. 核对结果`
+    const skillOf = async (id) => (await api('GET', `/api/skills/${id}`, { token: admin })).data
+    const bUncat = await api('POST', '/api/skills', { token: bDev.token, body: { name: 'B类未标注技能', summary: 'x', content: bSkillText('B类未标注技能', '不带分类提交'), version: '1.0.0' } })
+    const bUncatRec = bUncat.ok ? await skillOf(bUncat.data.id) : {}
+    check('B7：不带分类提交的 Skill 落「未标注」（不再混进「其他」），筛选条随之出现「未标注」',
+      bUncatRec.category === '未标注' && ((await api('GET', '/api/skills', { token: admin })).data.categories ?? []).includes('未标注'), clip({ rec: bUncatRec.category, err: bUncat.error }))
+    const bTagOnly = await api('POST', '/api/skills', { token: bDev.token, body: { name: 'B类标签派生技能', summary: 'x', content: bSkillText('B类标签派生技能', '只传标签'), tags: ['研发', '脚本'] } })
+    const bTagOnlyRec = bTagOnly.ok ? await skillOf(bTagOnly.data.id) : {}
+    check('B6：只传 tags 可作唯一写入口——首个标签是类目名时派生分类',
+      bTagOnlyRec.category === '研发' && JSON.stringify(bTagOnlyRec.tags) === JSON.stringify(['研发', '脚本']), clip(bTagOnlyRec, 200))
+    const bPlainTag = await api('POST', '/api/skills', { token: bDev.token, body: { name: 'B类普通标签技能', summary: 'x', content: bSkillText('B类普通标签技能', '普通标签'), tags: ['脚本'] } })
+    const bPlainTagRec = bPlainTag.ok ? await skillOf(bPlainTag.data.id) : {}
+    check('B6：只传普通标签不会把标签当成分类（仍为「未标注」，不产生 legacyTags）', bPlainTagRec.category === '未标注' && (bPlainTagRec.legacyTags ?? []).length === 0, clip(bPlainTagRec, 200))
+    const bLegacy = await api('POST', '/api/skills', { token: bDev.token, body: { name: 'B类遗留分类技能', summary: 'x', content: bSkillText('B类遗留分类技能', '遗留值'), category: '研发效能', tags: ['数据库'], version: '1.0.0' } })
+    const bLegacyRec0 = bLegacy.ok ? await skillOf(bLegacy.data.id) : {}
+    check('B6：提交遗留分类值——对齐标准类目、原值留痕 legacyTags、不混进 tags',
+      bLegacyRec0.category === '研发' && JSON.stringify(bLegacyRec0.tags) === JSON.stringify(['数据库']) && JSON.stringify(bLegacyRec0.legacyTags) === JSON.stringify(['研发效能']), clip(bLegacyRec0, 200))
+    const bSearchByLegacy = await api('GET', '/api/skills?q=' + encodeURIComponent('B类遗留分类技能') + '&category=' + encodeURIComponent('研发效能'), { token: admin })
+    const bSearchByTag = await api('GET', '/api/skills?q=' + encodeURIComponent('B类遗留分类技能') + '&tag=' + encodeURIComponent('研发效能'), { token: admin })
+    check('B6：搜索统一归一——分类参数传遗留值命中所属类目；标签匹配含留痕的原分类名',
+      bSearchByLegacy.ok && bSearchByLegacy.data.skills.some((s) => s.id === bLegacy.data?.id) && bSearchByTag.ok && bSearchByTag.data.skills.some((s) => s.id === bLegacy.data?.id),
+      clip({ byCategory: bSearchByLegacy.data?.skills?.map((s) => s.name), byTag: bSearchByTag.data?.skills?.map((s) => s.name) }))
+    const bAppend = bLegacy.ok ? await api('POST', '/api/skills', { token: bDev.token, body: { name: 'B类遗留分类技能', summary: 'x', content: bSkillText('B类遗留分类技能', '追加版本带分类'), category: '销售', version: '1.1.0' } }) : { ok: false }
+    const bLegacyRec1 = bAppend.ok ? await skillOf(bLegacy.data.id) : {}
+    check('B6：追加版本时带的分类与创建路径同口径归一（此前被静默丢弃）；未传标签则沿用原标签',
+      bLegacyRec1.category === '销售' && bLegacyRec1.currentVersion === '1.1.0' && JSON.stringify(bLegacyRec1.tags) === JSON.stringify(['数据库']), clip(bLegacyRec1, 200))
+
+    // -- B3：列表轻量化 ----------------------------------------------------------
+    const bListMember = await api('GET', '/api/skills', { token: bMember.token })
+    const bListMine = await api('GET', '/api/skills?mine=1', { token: bDev.token })
+    const bLight = (item) => item.versions.length > 0 && item.versions.every((v) => !('content' in v) && !('packageBase64' in v) && !('findings' in v) && !('approvals' in v)
+      && 'version' in v && 'status' in v && 'changelog' in v && 'submittedAt' in v && typeof v.hasPackage === 'boolean')
+    check('B3：市场列表只回版本元数据（不含 SKILL.md 全文 / 扫描发现 / 审批记录 / 包体）', bListMember.ok && bListMember.data.skills.length > 0 && bListMember.data.skills.every(bLight), clip(bListMember.data?.skills?.[0]?.versions?.[0]))
+    check('B3：「我的提交」视角同样轻量（作者此前在列表里拿到内联包体）', bListMine.ok && bListMine.data.skills.length > 0 && bListMine.data.skills.every(bLight))
+    check('B3：hasPackage 按实际有无包给出（无包为 false，此前剔除包体时无条件标 true）',
+      (bListMember.data?.skills ?? []).filter((s) => s.versions.every((v) => v.package === undefined)).every((s) => s.versions.every((v) => v.hasPackage === false)))
+    // 在途项（待审批）对非作者不可见——详情用管理面读，验证的是「详情出口保持全量」本身
+    const bDetail = await api('GET', `/api/skills/${bUncat.data?.id}`, { token: admin })
+    check('B3：详情接口保持全量（含 SKILL.md 全文）', bDetail.ok && String(bDetail.data.versions[0].content).includes('B类未标注技能'), clip(bDetail.error))
+
+    // -- B2：NAS 文件工具成功路径（此前自测只走过缺权限的拒绝路径） ------------------
+    const bNasFiles = await toolRun(admin, 'nas_fs_list', { nasId, path: '/' })
+    check('B2：nas_fs_list 在独立宿主下可成功执行（此前一调用即抛 cannot get property identityBinding without inject）',
+      bNasFiles.status === 200 && bNasFiles.isError === false && Array.isArray(bNasFiles.value?.files) && bNasFiles.value.files.length === 2, clip(bNasFiles, 300))
+    const bNasShares = await toolRun(admin, 'nas_fs_list', { nasId })
+    check('B2：nas_fs_list 省略 path 列出共享目录', bNasShares.isError === false && Array.isArray(bNasShares.value?.shares) && bNasShares.value.shares.length === 2, clip(bNasShares, 200))
+    const bNasSearch = await toolRun(admin, 'nas_fs_search', { nasId, pattern: 'report' })
+    check('B2：nas_fs_search 成功（同走身份软读）', bNasSearch.isError === false && bNasSearch.value?.files?.length === 1, clip(bNasSearch, 200))
+    const bNasMissing = await toolRun(admin, 'nas_fs_list', { nasId: 'nas_not_exist', path: '/' })
+    check('B2：NAS 不存在时返回业务错误（不再是先于业务校验的 cordis inject 错误）', bNasMissing.isError === true && /NAS 资产不存在/.test(bNasMissing.text), clip(bNasMissing.text))
+
+    // -- B1：事务流域的变更审计落库（此前 audit 未注入，审计被吞；写路由此前无自测） ----
+    const bFlow = await api('POST', '/api/flow/flows', { token: bMember.token, body: { name: 'B类审计回归事务流', steps: [{ key: 'draft', name: '起草', actorType: 'human' }, { key: 'review', name: '评审', actorType: 'human' }] } })
+    const bStep = bFlow.ok ? await api('POST', `/api/flow/flows/${bFlow.data.id}/steps/draft/transition`, { token: bMember.token, body: { action: 'complete' } }) : { ok: false }
+    const bTpl = await api('PUT', '/api/flow/templates', { token: admin, body: { code: 'b-audit-tpl', name: 'B类审计回归模板', steps: [{ key: 's1', name: '步骤一', actorType: 'human' }] } })
+    const auditOf = async (q) => (await api('GET', '/api/audit/logs?type=change&q=' + encodeURIComponent(q) + '&limit=20', { token: admin })).data?.items ?? []
+    const bFlowAudit = await auditOf('flow.create')
+    const bStepAudit = await auditOf('flow.step.complete')
+    const bTplAudit = await auditOf('flow.template.upsert')
+    check('B1：事务流创建的变更审计落库（actor=令牌身份，resourceId=事务流 id）',
+      bFlow.ok && bFlowAudit.some((item) => item.resourceId === bFlow.data.id && item.actorId === bMember.id), clip({ flow: bFlow.error, audit: bFlowAudit.slice(0, 1) }))
+    check('B1：步骤流转的变更审计落库', bStep.ok && bStepAudit.some((item) => item.resourceId === bFlow.data.id && item.actorId === bMember.id), clip({ step: bStep.error, audit: bStepAudit.slice(0, 1) }))
+    check('B1：模板 upsert 的变更审计落库', bTpl.ok && bTplAudit.some((item) => item.resourceId === 'b-audit-tpl'), clip({ tpl: bTpl.error, audit: bTplAudit.slice(0, 1) }))
+    await api('DELETE', '/api/flow/templates/b-audit-tpl', { token: admin })
+
+    // -- B9：面板三处 ------------------------------------------------------------
+    const bWidget = await toolRun(admin, 'panel_widget_data', { dept: 'rd' })
+    check('B9：panel_widget_data 返回信封 { dept, deptLabel, total, widgets }（此前裸数组，空态无法区分）',
+      bWidget.isError === false && bWidget.value?.dept === 'rd' && typeof bWidget.value?.deptLabel === 'string' && Array.isArray(bWidget.value?.widgets) && bWidget.value.total === bWidget.value.widgets.length, clip(bWidget.value, 300))
+    const bWidgetMiss = await toolRun(admin, 'panel_widget_data', { dept: 'rd', widget_id: 'no-such-widget' })
+    check('B9：查询不存在的 widget → total=0 且 note 说明原因', bWidgetMiss.isError === false && bWidgetMiss.value?.total === 0 && typeof bWidgetMiss.value?.note === 'string' && bWidgetMiss.value.note.length > 0, clip(bWidgetMiss.value))
+    const bWidgetByName = await toolRun(admin, 'panel_widget_data', { dept: '研发部' })
+    check('B9：dept 支持传中文名（按显示名解析到同一部门）', bWidgetByName.isError === false && bWidgetByName.value?.dept === 'rd', clip(bWidgetByName.value))
+    const bMsgUnknown = await toolRun(admin, 'panel_msg_send', { dept: '不存在的部门', text: 'x' })
+    check('B9：未知部门发消息给出明确错误并列出可用部门（此前是 TypeError）', bMsgUnknown.isError === true && /部门不存在/.test(bMsgUnknown.text) && /可用部门/.test(bMsgUnknown.text), clip(bMsgUnknown.text))
+    const bImportDenied = await toolRun(bMember.token, 'panel_demo_import', { dept: 'fin' })
+    check('B9：panel_demo_import 受 panel.config.write 保护（普通成员被拒 403）', bImportDenied.status === 403, clip(bImportDenied.error))
+    const bImport = await toolRun(bOrgAdmin, 'panel_demo_import', { dept: '财务部' })
+    const bFinWidgets = (await api('GET', '/api/panel/fin/widgets', { token: admin })).data?.widgets ?? []
+    const bFinKpis = (await api('GET', '/api/panel/fin/kpis', { token: admin })).data?.kpis ?? []
+    check('B9：演示看板可运行期导入（无需重启），KPI 与 widget 一律带 mock 来源徽标',
+      bImport.isError === false && bImport.value?.dept === 'fin' && bImport.value?.widgets > 0 && bFinWidgets.length > 0 && bFinWidgets.every((w) => w.source === 'mock') && bFinKpis.every((k) => k.source === 'mock'),
+      clip({ import: bImport, widgets: bFinWidgets.map((w) => w.source), kpis: bFinKpis.map((k) => k.source) }))
+    const bImportAudit = await auditOf('panel.demo.import')
+    check('B9：每次导入落审计（panel.demo.import，含覆盖前后规模）', bImportAudit.some((item) => item.resourceId === 'fin' && /整组覆盖看板配置/.test(item.detail ?? '')), clip(bImportAudit.slice(0, 1)))
+    await api('PUT', '/api/panel/fin/kpis', { token: admin, body: { kpis: [{ label: '真实来源KPI', value: '1', source: 'connector' }] } })
+    const bImportGuard = await toolRun(bOrgAdmin, 'panel_demo_import', { dept: 'fin' })
+    const bImportForced = bImportGuard.isError === true ? await toolRun(bOrgAdmin, 'panel_demo_import', { dept: 'fin', force: true }) : { isError: true, text: 'guard 未生效' }
+    check('B9：部门已有真实数据（非 mock 来源 / Agent 绑定）时须 force=true 才覆盖',
+      bImportGuard.isError === true && /force=true/.test(bImportGuard.text) && bImportForced.isError === false && bImportForced.value?.overwritten === true, clip({ guard: bImportGuard.text, forced: bImportForced }))
+
+    // -- B8：门户字段 ------------------------------------------------------------
+    const bPortalSkills = jsonBody(await rawReq('GET', '/api/portal/skills')).data ?? []
+    check('B8：/api/portal/skills 每条含 domain（归一后的业务域），tag 只放真正的标签',
+      bPortalSkills.length > 0 && bPortalSkills.every((item) => typeof item.domain === 'string') && bPortalSkills.every((item) => !tax.ASSET_CATEGORIES.includes(item.tag)), clip(bPortalSkills[0]))
+    const bApp = await api('POST', '/api/apps', { token: ops, body: { name: 'B类门户应用', attrs: { description: 'B8 门户字段 / B11 计量口径探针', appType: 'web', riskLevel: 'low', dataClass: 'internal', category: '研发', channels: ['钉钉'], url: 'https://b8-portal.example.com/app' } } })
+    const bAppId = bApp.data?.app?.id
+    // web 形态应用上线门禁：须先完成身份纳管（签发 OIDC 客户端），再提上线审批
+    if (bApp.ok) await api('POST', `/api/apps/${bAppId}/sso-client`, { token: admin, body: { redirectUris: ['https://b8-portal.example.com/cb'], consentRequired: false } })
+    const bAppOnline = bApp.ok ? await api('POST', `/api/apps/${bAppId}/transition`, { token: ops, body: { action: 'online' } }) : { ok: false }
+    if (bAppOnline.ok) await api('POST', `/api/approvals/${bAppOnline.data.approval.id}/decide`, { token: approver, body: { decision: 'approve', opinion: 'B8/B11 探针应用上线', confirmed: true } })
+    const bPortalApps = jsonBody(await rawReq('GET', '/api/portal/apps')).data ?? []
+    check('B8：/api/portal/apps 的 tag 改为「业务域 > 渠道 > 形态」（登记了业务分类的应用按业务域标注，不再被渠道名淹没）',
+      bPortalApps.some((item) => item.id === bAppId && item.tag === '研发'), clip({ app: bApp.error, online: bAppOnline.error, row: bPortalApps.find((item) => item.id === bAppId) }))
+
+    // -- B11：应用凭证的计量口径（与默认 scopes 里的 usage.write 对齐） ----------
+    const bAppCc = bApp.ok ? await api('POST', '/api/auth/client-credentials', { body: { clientId: bApp.data.credential.clientId, clientSecret: bApp.data.credential.clientSecret } }) : { ok: false }
+    const bAppToken = bAppCc.data?.token
+    const bAppOrg = bApp.data?.app?.orgId
+    const bMeter = { org: bAppOrg, subject: `app:${bAppId}`, principal: `app:${bAppId}`, resource: 'app:b-portal-probe', meters: [{ key: 'calls', value: 1, unit: '次' }] }
+    const bRecord = bAppToken ? await api('POST', '/api/usage/record', { token: bAppToken, body: { ...bMeter, idempotency_key: `b11-app-self-${bAppId}` } }) : { status: 0 }
+    check('B11：应用机器凭证可申报自身用量（subject=app:<id>），不再因默认 scopes 带 usage.write 却一律 403', bRecord.ok, clip(bRecord.error))
+    const bSpoof = bAppToken ? await api('POST', '/api/usage/record', { token: bAppToken, body: { ...bMeter, subject: 'app:app_other', idempotency_key: 'b11-app-spoof' } }) : { status: 0 }
+    const bCrossOrg = bAppToken ? await api('POST', '/api/usage/record', { token: bAppToken, body: { ...bMeter, org: 'org_unknown', idempotency_key: 'b11-app-cross-org' } }) : { status: 0 }
+    check('B11：应用凭证不能冒充他人主体、不能跨组织申报（403 留痕）', bSpoof.status === 403 && bCrossOrg.status === 403, clip({ spoof: bSpoof.error, cross: bCrossOrg.error }))
+    // 使用报告：应用没有安装边，授权关系靠下载流水（取包即登记）。取一个已上架 Skill（包只对已发布版本可取）
+    const bPublished = ((await api('GET', '/api/skills', { token: admin })).data.skills ?? []).filter((s) => s.status === 'published')
+    const bSkillRef = bPublished[0]?.id
+    const bUsageReport = (suffix) => ({ assetType: 'skill', assetRef: bSkillRef, action: 'read', idempotencyKey: `app:${bAppId}:b11-${suffix}` })
+    const bReportDenied = bAppToken ? await api('POST', '/api/assets/usage-reports', { token: bAppToken, body: bUsageReport('before') }) : { status: 0 }
+    const bPkg = bAppToken ? await rawReq('GET', `/api/skills/${bSkillRef}/package`, { headers: { authorization: `Bearer ${bAppToken}` } }) : { status: 0 }
+    const bReport = bAppToken ? await api('POST', '/api/assets/usage-reports', { token: bAppToken, body: bUsageReport('after') }) : { status: 0 }
+    check('B11：使用报告——未获取的资产 fail-closed（NO_GRANT）；应用取包后可提报，归因字段为 resourceType=app（不冒充 Agent）',
+      bReportDenied.status === 403 && bReportDenied.error?.code === 'NO_GRANT' && bPkg.status === 200 && bReport.ok && bReport.data?.report?.resourceType === 'app' && bReport.data?.report?.resourceId === bAppId && bReport.data?.report?.agentId === undefined,
+      clip({ denied: bReportDenied.error, pkg: bPkg.status, report: bReport.data?.report ?? bReport.error }, 360))
   }
 
   section('凭证零进平台（红线一 · T-24 全目录扫描）')

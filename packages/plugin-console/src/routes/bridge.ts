@@ -5,7 +5,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { t } from '../../../platform-i18n/src/index.ts'
 import type { ConsoleRouteDeps } from './deps.ts'
-import { platformVersionInfo, lookupsFromHost, resolveUnifiedPrincipal, toCallerInfo, buildOpenApiDocument, PlatformEvents } from '../../../platform-core/src/index.ts'
+import { platformVersionInfo, MCP_SERVER_NAME, lookupsFromHost, resolveUnifiedPrincipal, toCallerInfo, buildOpenApiDocument, PlatformEvents } from '../../../platform-core/src/index.ts'
 import type { CallerInfo, HttpExchange } from '../../../platform-core/src/index.ts'
 import { noteForwardedPrincipal } from '../../../plugin-connect/src/host.ts'
 import { consolePermissionAllows } from './mcp-dataplane.ts'
@@ -160,7 +160,9 @@ export function registerBridgeRoutes(ctx: Context, deps: ConsoleRouteDeps): void
     // 工具级权限校验：以工具声明的最小权限点为准，缺省仅要求登录
     const definition = ctx.tools.schemas().find((tool) => tool.name === input.name)
     const required = definition?.permission
-    if (required && !info.permissions.includes('*') && !info.permissions.includes(required)) {
+    // B12：判定走共享的 permissionPointAllows（蕴含表 + 逗号任一），与 tools/list 过滤同一判定面——
+    // 此前这里手写「* 或点直持」，声明了蕴含点或逗号任一点的工具会被列出却调不通。
+    if (required && !consolePermissionAllows(info, required)) {
       ctx.platformBus.emit('audit.authz.denied', {
         actorId: info.userId ?? info.principalId,
         actorName: info.name,
@@ -190,7 +192,7 @@ export function registerBridgeRoutes(ctx: Context, deps: ConsoleRouteDeps): void
   // 服务端会话仅为客户端兼容）/ notifications/*（202）/ tools/list / tools/call / ping。
   // 每请求 Bearer 鉴权（人/机器令牌皆可），工具级权限点 + 身份注入与 REST 工具桥完全一致。
   // 不提供 GET SSE 长流（纯 JSON 响应形态合规）；外部 MCP 客户端接入示例：
-  //   {"mcpServers":{"dsh-ops-platform":{"url":"http://<平台>:7300/mcp","headers":{"Authorization":"Bearer <平台令牌>"}}}}
+  //   {"mcpServers":{"ybk-aios":{"url":"http://<平台>:7300/mcp","headers":{"Authorization":"Bearer <平台令牌>"}}}}
   const mcpCallerFromToken = async (exchange: HttpExchange): Promise<CallerInfo | undefined> => {
     const header = String(exchange.headers['authorization'] ?? '')
     if (!header.startsWith('Bearer ')) {
@@ -264,7 +266,7 @@ export function registerBridgeRoutes(ctx: Context, deps: ConsoleRouteDeps): void
           {
             protocolVersion: '2025-03-26',
             capabilities: { tools: {} },
-            serverInfo: { name: 'dsh-ops-platform', title: '元冰可|企业AI资源管理平台 · MCP 网关', version: platformVersionInfo().version },
+            serverInfo: { name: MCP_SERVER_NAME, title: '元冰可|企业AI资源管理平台 · MCP 网关', version: platformVersionInfo().version },
             instructions: '元冰可|企业AI资源管理平台（IAM/MCP/Skill/Agent/应用/NAS/用量计量/审计）。工具权限与控制台账号一致：先用 nas_list / mcp_service_list / skill_search 等盘点资产，再按需调用写类工具。',
           },
           { 'mcp-session-id': `dshmcp-${Date.now().toString(36)}` },
@@ -299,7 +301,8 @@ export function registerBridgeRoutes(ctx: Context, deps: ConsoleRouteDeps): void
         // 令牌（任意 scopes 的机器凭证）放行。现收敛：未声明 permission 的工具一律要求 console.login
         // 基线；存量工具的逐一 permission 声明（最小权限映射）另立台账跟进。
         const required = definition.permission ?? 'console.login'
-        if (!info.permissions.includes('*') && !info.permissions.includes(required)) {
+        // B12：与 REST 工具桥同走共享判定面（蕴含表 + 逗号任一）
+        if (!consolePermissionAllows(info, required)) {
           ctx.platformBus.emit('audit.authz.denied', {
             actorId: info.userId ?? info.principalId,
             actorName: info.name,

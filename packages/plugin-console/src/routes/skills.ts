@@ -6,9 +6,17 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { HttpExchange } from '../../../platform-core/src/index.ts'
-import type { SkillRecord } from '../../../plugin-skillhub/src/index.ts'
+import type { SkillRecord, SkillVersion } from '../../../plugin-skillhub/src/index.ts'
 import { t } from '../../../platform-i18n/src/index.ts'
 import type { ConsoleRouteDeps } from './deps.ts'
+
+/** 列表出口的版本元数据（SkillVersion 的子集 + hasPackage）。 */
+type SkillVersionMeta = Pick<SkillVersion, 'version' | 'status' | 'changelog' | 'submittedAt'>
+  & Partial<Pick<SkillVersion, 'publishedAt' | 'rejectedReason' | 'package'>>
+  & { hasPackage: boolean }
+
+/** Skill 列表项：记录级字段全量，versions 只含元数据（B3）。 */
+type SkillListItem = Omit<SkillRecord, 'versions'> & { versions: SkillVersionMeta[] }
 
 export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void {
   const { guarded, body, changeLog, caller } = deps
@@ -35,9 +43,10 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
   /** 非管理面/作者视角剔除版本内嵌包体（packageBase64 可达数十 MB 且为受控分发物，P1-02）。 */
   const stripPackages = (skill: SkillRecord): SkillRecord => ({
     ...skill,
-    versions: skill.versions.map(({ packageBase64, ...rest }) => {
+    versions: skill.versions.map((version) => {
+      const { packageBase64, ...rest } = version
       void packageBase64
-      return { ...rest, hasPackage: true } as typeof rest & { hasPackage: boolean }
+      return { ...rest, hasPackage: Boolean(packageBase64) || Boolean(version.package) }
     }),
   })
 
@@ -48,6 +57,32 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
     const privileged = ctx.skillHub.isPrivileged(info.permissions)
       || skill.authorId === (info.userId ?? info.principalId)
     return privileged ? skill : stripPackages(skill)
+  }
+
+  /**
+   * 列表出口的版本投影（B3，2026-12-01）：只回版本元数据。SKILL.md 全文、扫描发现、审批记录与
+   * 包体走详情接口（GET /api/skills/:id）与受控下载通道——此前列表整条透传，市场一次拉取
+   * 带回全部版本的全文，作者 / 审批面视角还内联数十 MB 的 packageBase64。
+   * hasPackage 按实际有无包给出（此前剔除包体时无条件标 true）。
+   */
+  const toListItem = (skill: SkillRecord): SkillListItem => ({
+    ...skill,
+    versions: skill.versions.map((version) => ({
+      version: version.version,
+      status: version.status,
+      changelog: version.changelog,
+      submittedAt: version.submittedAt,
+      ...(version.publishedAt ? { publishedAt: version.publishedAt } : {}),
+      ...(version.rejectedReason ? { rejectedReason: version.rejectedReason } : {}),
+      ...(version.package ? { package: version.package } : {}),
+      hasPackage: Boolean(version.packageBase64) || Boolean(version.package),
+    })),
+  })
+
+  /** 列表视图：可见性裁决 + 轻量投影（市场 / 我的提交 / 待审批三个子视图同一口径）。 */
+  const listView = (skill: SkillRecord, exchange: HttpExchange): SkillListItem => {
+    if (!skillVisibleTo(skill, exchange)) throw new Error(t('Skill 不存在：{id}', { id: skill.id }))
+    return toListItem(skill)
   }
 
   /**
@@ -77,13 +112,13 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
     // heat[30] 只在默认市场列表（无 mine/pending 收敛）时附带——两个子视图不渲染热力，省一次聚合
     const withHeat = exchange.query.get('mine') !== '1' && exchange.query.get('pending') !== '1'
     const heat = withHeat ? heatBySkill() : undefined
-    const enrich = (skill: SkillRecord) => ({
+    const enrich = (skill: SkillListItem) => ({
       ...skill,
       ...(heat ? { heat: heat.bySkill.get(skill.id) ?? Array<number>(30).fill(0) } : {}),
     })
     if (exchange.query.get('mine') === '1') {
       const info = caller(exchange)
-      return { skills: ctx.skillHub.skills().find((skill) => skill.authorId === (info.userId ?? info.principalId)).map(enrich) }
+      return { skills: ctx.skillHub.skills().find((skill) => skill.authorId === (info.userId ?? info.principalId)).map((skill) => enrich(listView(skill, exchange))) }
     }
     if (exchange.query.get('pending') === '1') {
       // P1-02：在途清单（待审批/扫描中/驳回）只对作者本人与审批/发布管理面开放——
@@ -91,10 +126,11 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
       const info = caller(exchange)
       const gatekeeper = ctx.skillHub.isPrivileged(info.permissions)
       return { skills: ctx.skillHub.skills().find((skill) => ['pending_approval', 'scanning', 'rejected'].includes(skill.status))
-        .filter((skill) => gatekeeper || skill.authorId === (info.userId ?? info.principalId)).map(enrich) }
+        .filter((skill) => gatekeeper || skill.authorId === (info.userId ?? info.principalId))
+        .map((skill) => enrich(listView(skill, exchange))) }
     }
     // 市场列表含在途项（待审批/扫描中，排最前带状态徽标）：审批人无需切页即可看到待办；
-    // P1-02 / A3：可见性在服务层收敛（visibility + 在途项仅作者/管理面），并剔除版本包体
+    // P1-02 / A3：可见性在服务层收敛（visibility + 在途项仅作者/管理面）；B3：只回版本元数据
     const skills = ctx.skillHub.search({
       q: exchange.query.get('q') ?? undefined,
       category: exchange.query.get('category') ?? undefined,
@@ -102,7 +138,7 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
       sort: (exchange.query.get('sort') ?? 'downloads') as 'downloads' | 'rating' | 'updated',
       includePending: true,
       viewer: viewerOf(exchange),
-    }).map((skill) => enrich(skillView(skill, exchange)))
+    }).map((skill) => enrich(toListItem(skill)))
     return { skills, categories: ctx.skillHub.categories(), ...(heat ? { heatAxis: heat.axis } : {}) }
   })
 

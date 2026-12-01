@@ -66,20 +66,23 @@ BASE = http://192.168.0.7:7300/api/portal
 | `GET /api/portal/employees` | 数字员工（已上线 Agent） | `resourceCore` agent，仅 `online` |
 | `GET /api/portal/solutions` | 解决方案 | 暂无数据源 → `[]`（门户降级展示内置样板） |
 | `GET /api/portal/tools` | AI 工具地图 | 暂无数据源 → `[]`（同上） |
-| `GET /api/portal/skills` | 技能/提示词库 | `skillHub`，仅 `published` |
+| `GET /api/portal/skills` | 技能/提示词库 | `skillHub`，仅 `published` 且 `visibility=all`（组织受限 / 用户组受限的技能不出门户） |
 | `GET /api/portal/stats` | 首页统计 4 卡 | 平台实时计数 |
 
 通用应答：`{code:0, message:"ok", data:[...]}`（`code` 0/200 为成功），`Content-Type: application/json; charset=utf-8`，
 `Cache-Control: no-cache`；空值一律空串不返回 null；`launchDate` 为 `YYYY-MM-DD` 或空串（空串=未上线）。
 
 `launchDate` 口径：应用/Agent 取生命周期最近一次进入 `online` 的日期；Skill 取最近一次版本 `publishedAt`。
-应用 `tag` 优先取发布渠道 `channels[0]`，未登记渠道时用应用形态（Web/H5/小程序/桌面端/API）；
+应用 `tag` 取「**业务域 > 发布渠道 > 形态**」：优先用应用登记的业务分类（平台标准 11 项，已按请求语言翻译；
+`其他` / `未标注` 不算有区分度的业务域，跳过），未登记或不可用时取发布渠道 `channels[0]`，再回落应用形态
+（Web/H5/小程序/桌面端/API）。Skill 条目另有 `domain` 字段单独承载业务域（口径同上），`tag` 只放该技能的
+首个标签（无标签为空串）——门户可跨 `/apps` 与 `/skills` 按 `domain` 聚合。
 `accent` 为平台按 id 稳定生成的卡片主题色（#RRGGBB）；`dept` 取归属组织名（组织未命名时回退空串/作者名）。
 
 `skills.downloadUrl`：已上架技能包的**登录下载端点绝对地址**（`<对外基址>/api/portal/skills/:id/download`，
 zip 直出）。**api.md v1.1 起该端点必须携带门户登录令牌**：请求头 `Authorization: Bearer <token>`
 （门户 OIDC 登录换取的 access_token 或平台会话令牌均可），未带/无效令牌返回 401 契约错误
-（`{code:40100,...}`），登录后未上架/未知 id 返回 404。平台按解析出的登录用户登记下载计量与审计
+（`{code:40100,...}`），登录后未上架/未知 id（含组织受限技能）返回 404。平台按解析出的登录用户登记下载计量与审计
 （`portal.skill.download`：谁、时间、下载了什么、来源 IP）；仅 `published` 状态技能可下载。
 配套 CORS：门户预检 `OPTIONS` 已放行 `authorization` 请求头（`Access-Control-Allow-Headers: authorization, content-type`）。
 
@@ -98,7 +101,7 @@ zip 直出）。**api.md v1.1 起该端点必须携带门户登录令牌**：请
 | `PORTAL_API_PREFIX` | `/api/portal` | 端点前缀（变更后需同步告知门户方更新 VITE_API_BASE） |
 | `PORTAL_PUBLIC_BASE` | `http://192.168.0.7:7300` | 平台对外基址——`downloadUrl` 等绝对地址字段的拼装基准（反代/换址时覆盖） |
 | `PORTAL_CORS_ORIGINS` | （空） | 追加放行的门户来源，逗号分隔 |
-| `PORTAL_HIDE_CONFIDENTIAL` | （关） | `1` 时机密级（dataClass=confidential）应用不出现在门户 |
+| `PORTAL_HIDE_CONFIDENTIAL` | `1`（开） | 默认隐藏机密级（dataClass=confidential）应用；`=0` 显式关闭后才出现在门户（安全审查 P1-03：匿名访客默认不应看到机密级资产） |
 
 systemd 部署（`/opt/ops-platform`）在 `ops-platform.service` 的 `Environment=` 行追加即可，改后 `systemctl restart ops-platform` 生效。
 

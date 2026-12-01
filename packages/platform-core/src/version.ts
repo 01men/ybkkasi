@@ -11,6 +11,14 @@ import { fileURLToPath } from 'node:url'
 /** 平台包名（根 package.json 的 name，安装形态下同样成立）。 */
 export const PLATFORM_PACKAGE = 'dsh-enterprise-ops'
 
+/**
+ * 平台 MCP 服务的对外标识（B10，2026-12-01 单一事实源）：
+ * 既作 `/mcp` initialize 应答的 serverInfo.name，也作个人接入令牌配置里 mcpServers 的键名。
+ * 此前两处各写各的（serverInfo 叫 dsh-ops-platform、令牌配置叫 ybk-aios），同一服务两个名字。
+ * 客户端本地配置里的键名只是别名，服务端不校验——存量用旧名的客户端配置无需改动。
+ */
+export const MCP_SERVER_NAME = 'ybk-aios'
+
 export type InstallMode = 'source' | 'bundle'
 
 export interface PlatformVersionInfo {

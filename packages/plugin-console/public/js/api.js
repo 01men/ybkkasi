@@ -61,10 +61,13 @@ export const session = {
     return this.user?.permissions ?? []
   },
   can(point) {
-    // console.read 蕴含规则的镜像（权威判定面：platform-core rest-gate.ts IMPLIED_POINTS，
-    // 两处须同步改）——真实用户持 console.login 即视为持控制台只读基线，导航不因改点消失
-    if (point === 'console.read' && this.permissions.includes('console.login')) return true
-    return this.permissions.includes('*') || this.permissions.includes(point)
+    // 与权威判定面同步（platform-core rest-gate.ts permissionPointAllows，两处须同步改）：
+    // ① console.read 蕴含规则——真实用户持 console.login 即视为持控制台只读基线，导航不因改点消失；
+    // ② 逗号任一（B12）——'a.b,c.d' 任一项满足即放行。
+    const permissions = this.permissions
+    return String(point).split(',').map((item) => item.trim()).filter(Boolean).some((candidate) =>
+      (candidate === 'console.read' && permissions.includes('console.login'))
+      || permissions.includes('*') || permissions.includes(candidate))
   },
 }
 

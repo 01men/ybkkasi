@@ -8,8 +8,8 @@
  * （唯一权威写入点，见 plugin-console/src/index.ts），本模块只消费。
  *
  * 依赖方向：platform-core 不反向依赖业务插件——audit 经最小结构类型注入
- * （调用方 ctx 结构化满足即可）；flow-core 等未注入 audit 的插件不得调用
- * changeLog（构造时缺 audit 则 changeLog 快速失败，防静默丢审计）。
+ * （调用方 ctx 结构化满足即可）；未注入 audit 的插件不得调用 changeLog
+ * （构造时缺 audit 则 changeLog 快速失败，防静默丢审计——B1 后 flow-core 已注入 audit）。
  */
 import type { HttpExchange, HttpHandler, RouteAuthDecl } from './http.ts'
 import type { WorkCallerRef } from './workforce-port.ts'
@@ -75,11 +75,18 @@ export { IMPLIED_POINTS }
  * 同一判定面（'*' 直通 / 点直持 / 蕴含表命中），供非 REST 面（如 /mcp bridge 的
  * tools/list 过滤探针）单点复用——蕴含表是本模块常量，导出后不再需要借
  * createRestGate 的桩 host 间接取布尔（platform-core 冻结期的过渡实现已可替换）。
+ *
+ * 逗号任一（B12，2026-12-01）：point 可写成 `'agent.approve,agent.offline'`——任一项满足即放行，
+ * 每一项各自再走蕴含表。此前一个工具需要「A 或 B」时表达不了，只能在调用点手写判断；
+ * 路由声明里的逗号写法（transition 路由的 auth 矩阵登记）现在与判定面语义一致。
  */
 export function permissionPointAllows(permissions: string[], point: string): boolean {
-  const impliedBy = IMPLIED_POINTS[point]
-  return permissions.includes('*') || permissions.includes(point)
-    || (impliedBy !== undefined && permissions.includes(impliedBy))
+  const alternatives = point.split(',').map((item) => item.trim()).filter(Boolean)
+  return alternatives.some((candidate) => {
+    const impliedBy = IMPLIED_POINTS[candidate]
+    return permissions.includes('*') || permissions.includes(candidate)
+      || (impliedBy !== undefined && permissions.includes(impliedBy))
+  })
 }
 
 export function createRestGate(ctx: RestGateHost): RestGate {

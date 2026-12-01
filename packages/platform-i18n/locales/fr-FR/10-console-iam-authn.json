@@ -682,5 +682,10 @@
   "v{version} 资源包重传（{storage}{size}）": "Retéléversement du paquet de ressources v{version} ({storage}{size})",
   "调用方与 Agent「{name}」无归属关系（非负责人 / 绑定用户 / 归属组织成员 / 管理员），已拒绝并留痕": "L'appelant n'a aucun lien avec l'agent « {name} » (ni responsable, ni utilisateur associé, ni membre de son organisation, ni administrateur) ; requête refusée et consignée",
   "调用方与被调员工无归属关系（非负责人 / 绑定用户 / 归属组织成员 / 管理员），本次协作拒绝并留痕": "L'appelant n'a aucun lien avec l'employé cible (ni responsable, ni utilisateur associé, ni membre de son organisation, ni administrateur) ; collaboration refusée et consignée",
-  "个人接入令牌仅限员工本人签发，机器凭证请使用 client-credentials 短时令牌": "Les jetons d'accès personnels ne peuvent être émis que par l'employé lui-même ; les identifiants machine doivent utiliser des jetons client-credentials de courte durée"
+  "个人接入令牌仅限员工本人签发，机器凭证请使用 client-credentials 短时令牌": "Les jetons d'accès personnels ne peuvent être émis que par l'employé lui-même ; les identifiants machine doivent utiliser des jetons client-credentials de courte durée",
+  "机器凭证未绑定 Agent 或应用资源，无自有计量主体": "L'identifiant machine n'est lié à aucune ressource Agent ou application : aucun sujet de metering propre",
+  "事件 org={org} 超出绑定{kind}组织（{orgId}）": "L'organisation org={org} de l'événement est hors du périmètre du {kind} lié ({orgId})",
+  "应用": "application",
+  "机器主体（{refType}）暂不支持凭证提报：本能力面向 Agent 与应用的机器身份（refType=agent / app）": "Les principaux machine ({refType}) ne peuvent pas encore déclarer d'usage avec leurs identifiants : cette capacité vise les identités machine Agent et application (refType=agent / app)",
+  "本 {kind} 尚未获取该资产，使用凭证被拒：先完成获取（skill 走 install/download；MCP 走权限组绑定），再提报": "Ce {kind} n'a pas encore acquis l'actif ; identifiant refusé : acquérez-le d'abord (skill via install/download ; MCP via l'attache à un groupe de permissions), puis déclarez"
 }

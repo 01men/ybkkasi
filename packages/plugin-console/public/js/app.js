@@ -352,8 +352,14 @@ function renderShell(page, params, builder) {
   window.__updatePoll = setInterval(() => { if (session.token) void mountUpdateBadge() }, 30 * 60 * 1000)
 
   const content = $('#page-content')
+  // 渲染令牌（B5，2026-12-01）：#page-content 在页面间复用，页面 builder 的异步回调可能在用户已切页后
+  // 才完成——过期回调写 content（或抛错后触发下方的兜底错误卡）会把正在显示的新页面覆盖掉。
+  // 每次导航递增令牌并经 ctx.isStale() 交给页面：页面在 await 之后自查，过期即静默丢弃。
+  const renderSeq = (content.__renderSeq = (content.__renderSeq ?? 0) + 1)
+  const isStale = () => content.__renderSeq !== renderSeq
   // 页面级统一兜底：任一页 builder 抛错（首请求 403/网络失败等）不再留白，渲染可重试错误卡
-  builder(content, params, { rerender: navigate }).catch((error) => {
+  builder(content, params, { rerender: navigate, isStale }).catch((error) => {
+    if (isStale()) return // 已被更新的导航取代：过期错误不覆盖当前页面
     content.innerHTML = `
       <div class="card card-pad" style="text-align:center;padding:44px 24px">
         <div style="font-size:30px;margin-bottom:10px">🚫</div>

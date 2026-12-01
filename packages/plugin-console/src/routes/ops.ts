@@ -48,8 +48,9 @@ export function registerOpsRoutes(ctx: Context, deps: ConsoleRouteDeps): void {
    * 计量自推（self-report）防伪造（C22/D11/V23 关联）：usage.write 是 Agent 默认凭证权限点，
    * 请求体 subject/org 此前不做归属校验，任意持点主体可伪造他者（他 agent/他人/他组织）的计量事实。
    * 现按可信 caller（exchange.principal，禁止来自请求参数）收敛 subject 归属：
-   *   - machine：只能申报与自己凭证绑定的 agent:<refId>（refId 与令牌 principal.refId 一致）；
-   *     事件 org 与该 Agent 登记组织不一致同样拒绝（跨组织）；
+   *   - machine：只能申报与自己凭证绑定的 agent:<refId> / app:<refId>（refId 与令牌 principal.refId 一致；
+   *     应用凭证默认 scopes 含 usage.write，B11 起与 Agent 同口径）；
+   *     事件 org 与该资源登记组织不一致同样拒绝（跨组织）；
    *   - human：只能申报自己（user:<userId>）或本组织子树内的协作类键（kb:* / panel:*）；
    *   - '*' 平台管理员保留既有运维补录路径（既有合法路径不动）。
    * 跨主体/跨组织 → 403 中文拒绝 + audit.authz.denied 留痕（不静默改写）。
@@ -76,18 +77,21 @@ export function registerOpsRoutes(ctx: Context, deps: ConsoleRouteDeps): void {
   const assertUsageSubjectOwnership = (exchange: HttpExchange, info: ReturnType<ConsoleRouteDeps['caller']>, input: { org: string; subject: string }): boolean => {
     if (info.permissions.includes('*')) return true
     if (info.kind === 'machine') {
-      const boundSubject = info.refType === 'agent' && info.refId ? `agent:${info.refId}` : ''
+      // B11（2026-12-01）：Agent 与应用机器凭证均可申报自身（agent:<id> / app:<id>）——应用凭证默认
+      // scopes 含 usage.write（直连消耗自推计量），此前这里只认 agent，应用持该权限点却一律 403。
+      const boundType = info.refType === 'agent' || info.refType === 'app' ? info.refType : ''
+      const boundSubject = boundType && info.refId ? `${boundType}:${info.refId}` : ''
       if (!boundSubject) {
-        denyUsageOwnership(exchange, info, input.subject, t('机器凭证未绑定 Agent 资源，无自有计量主体'))
+        denyUsageOwnership(exchange, info, input.subject, t('机器凭证未绑定 Agent 或应用资源，无自有计量主体'))
         return false
       }
       if (input.subject !== boundSubject) {
         denyUsageOwnership(exchange, info, input.subject, t('机器主体只能申报自身计量 subject={subject}', { subject: boundSubject }))
         return false
       }
-      const agent = ctx.resourceCore.get('agent', info.refId!)
-      if (agent?.orgId && input.org && input.org !== agent.orgId) {
-        denyUsageOwnership(exchange, info, input.subject, t('事件 org={org} 超出绑定 Agent 组织（{orgId}）', { org: input.org, orgId: agent.orgId }))
+      const resource = boundType ? ctx.resourceCore.get(boundType, info.refId!) : undefined
+      if (resource?.orgId && input.org && input.org !== resource.orgId) {
+        denyUsageOwnership(exchange, info, input.subject, t('事件 org={org} 超出绑定{kind}组织（{orgId}）', { org: input.org, kind: boundType === 'app' ? t('应用') : 'Agent', orgId: resource.orgId }))
         return false
       }
       return true

@@ -692,30 +692,72 @@ const pickerRegistry = new Map()
  * @param options Array<{ value, label, group? }> — label 建议传完整路径（如「法人 / 部门」）
  * @param opts.emptyLabel 允许空值时的占位项文案（如「（作为顶级组织）」）；不传则必选
  */
-export function searchableSelectField(name, options, { value, placeholder = '点击选择，支持搜索', emptyLabel } = {}) {
+export function searchableSelectField(name, options, { value, placeholder, emptyLabel } = {}) {
   const key = `ss${++pickerSeq}`
-  pickerRegistry.set(key, { options, emptyLabel, placeholder })
+  const placeholderText = placeholder ?? rqI18n.t('点击选择，支持搜索')
+  pickerRegistry.set(key, { options, emptyLabel, placeholder: placeholderText })
   const selected = options.find((opt) => opt.value === value)
   return `
     <div class="searchable-select" data-sselect="${key}">
       <input type="hidden" name="${esc(name)}" value="${esc(value ?? '')}">
-      <input class="input" type="text" readonly data-ss-display placeholder="${esc(placeholder)}" value="${esc(selected?.label ?? '')}" title="${esc(selected?.label ?? '')}">
+      <input class="input" type="text" readonly data-ss-display placeholder="${esc(placeholderText)}" value="${esc(selected?.label ?? '')}" title="${esc(selected?.label ?? '')}">
       <div class="searchable-select-menu" data-ss-menu>
-        <div class="searchable-select-search">${icon('search', 14)}<input type="text" data-ss-q placeholder="输入名称或路径关键词过滤"></div>
+        <div class="searchable-select-search">${icon('search', 14)}<input type="text" data-ss-q placeholder="${esc(rqI18n.t('输入名称或路径关键词过滤'))}"></div>
         <div class="searchable-select-list" data-ss-list></div>
       </div>
     </div>`
 }
 
+/**
+ * 下拉菜单的固定定位（B4，2026-12-01）：菜单 position:fixed，坐标按触发框实时计算——此前是 absolute，
+ * 挂在 overflow-y:auto 的弹窗体 / 抽屉体里，窗口矮时菜单被滚动容器裁切、滚到底也看不到后半段选项。
+ *   - 贴齐触发框下方；下方放不下且上方更宽裕时向上翻转；
+ *   - 宽度不小于触发框（下限 280px），不超出视口；高度约束在视口内，超出由列表内部滚动；
+ *   - 弹窗体滚动 / 窗口缩放时重定位（scroll 不冒泡，用 capture 捕获任意滚动容器）。
+ */
+function positionPickerMenu(anchor, menu) {
+  const rect = anchor.getBoundingClientRect()
+  const gap = 4
+  const viewportH = window.innerHeight
+  const viewportW = window.innerWidth
+  const width = Math.min(Math.max(rect.width, 280), viewportW - 16)
+  const left = Math.max(8, Math.min(rect.left, viewportW - width - 8))
+  const spaceBelow = viewportH - rect.bottom - gap - 8
+  const spaceAbove = rect.top - gap - 8
+  const flip = spaceBelow < 180 && spaceAbove > spaceBelow
+  menu.style.left = `${left}px`
+  menu.style.width = `${width}px`
+  menu.style.maxHeight = `${Math.max(120, Math.min(300, flip ? spaceAbove : spaceBelow))}px`
+  menu.style.top = flip ? 'auto' : `${rect.bottom + gap}px`
+  menu.style.bottom = flip ? `${viewportH - rect.top + gap}px` : 'auto'
+}
+
+/** 打开中的选择器（picker → 重定位函数）。弹窗销毁后节点断连，下一次滚动 / 缩放事件自动清理。 */
+const openPickers = new Map()
+let repositionBound = false
+function bindRepositionOnce() {
+  if (repositionBound) return
+  repositionBound = true
+  const repositionAll = () => {
+    for (const [picker, reposition] of openPickers) {
+      if (!picker.isConnected) { openPickers.delete(picker); continue }
+      reposition()
+    }
+  }
+  window.addEventListener('scroll', repositionAll, true)
+  window.addEventListener('resize', repositionAll)
+}
+
 /** 在容器内激活所有 searchable-select / multi-select（弹窗内容插入 DOM 后调用一次）。 */
 let pickerGlobalBound = false
 export function mountSearchableSelects(rootEl) {
+  bindRepositionOnce()
   // 全局点击关闭只绑一次，避免每次弹窗都向 document 累积监听器
   if (!pickerGlobalBound) {
     pickerGlobalBound = true
     document.addEventListener('click', (e) => {
       document.querySelectorAll('.searchable-select.open').forEach((p) => {
-        if (!p.contains(e.target)) p.classList.remove('open')
+        if (!p.contains(e.target)) closePicker(p)
       })
     })
   }
@@ -776,20 +818,32 @@ export function mountSearchableSelects(rootEl) {
         }
       })
       const active = list.querySelector('.searchable-select-item.active')
-      if (active) active.scrollIntoView({ block: 'center' })
+      if (active) active.scrollIntoView({ block: 'nearest' })
     }
 
     const openMenu = () => {
-      picker.classList.add('open')
+      openPicker(picker, () => positionPickerMenu(picker, menu))
       renderList('')
       qEl.value = ''
       setTimeout(() => qEl.focus(), 0)
     }
-    const closeMenu = () => picker.classList.remove('open')
+    const closeMenu = () => closePicker(picker)
     display.onclick = () => { picker.classList.contains('open') ? closeMenu() : openMenu() }
     qEl.oninput = () => renderList(qEl.value)
     menu.onclick = (e) => e.stopPropagation()
   })
+}
+
+/** 打开选择器：置 open 态并登记重定位函数（列表渲染后调用 positionPickerMenu 贴齐触发框）。 */
+function openPicker(picker, position) {
+  picker.classList.add('open')
+  openPickers.set(picker, position)
+  position()
+}
+
+function closePicker(picker) {
+  picker.classList.remove('open')
+  openPickers.delete(picker)
 }
 
 // ---------- 多选搜索选择器（绑定主体/限定用户/编排 Agent 等多选场景） ----------
@@ -800,9 +854,10 @@ export function mountSearchableSelects(rootEl) {
  * @param options Array<{ value, label, group? }>
  * @param opts.values 初始选中值数组
  */
-export function multiSelectField(name, options, { values = [], placeholder = '搜索并选择，可多选' } = {}) {
+export function multiSelectField(name, options, { values = [], placeholder } = {}) {
   const key = `ms${++pickerSeq}`
-  pickerRegistry.set(key, { options, placeholder, multi: true })
+  const placeholderText = placeholder ?? rqI18n.t('搜索并选择，可多选')
+  pickerRegistry.set(key, { options, placeholder: placeholderText, multi: true })
   return `
     <div class="searchable-select multi-select" data-sselect="${key}">
       <input type="hidden" name="${esc(name)}" value="${esc(values.map(String).join(','))}">
@@ -821,6 +876,7 @@ function mountMultiPicker(picker, conf) {
   const box = picker.querySelector('[data-ms-box]')
   const chipsEl = picker.querySelector('[data-ms-chips]')
   const inlineQ = picker.querySelector('[data-ms-q]')
+  const menu = picker.querySelector('[data-ss-menu]')
   const list = picker.querySelector('[data-ss-list]')
   let selected = hidden.value ? hidden.value.split(',').filter(Boolean) : []
 
@@ -831,9 +887,9 @@ function mountMultiPicker(picker, conf) {
     chipsEl.innerHTML = selected.map((v) => `
       <span class="ms-chip" title="${esc(labelOf(v))}">
         <span class="ms-chip-label">${esc(labelOf(v))}</span>
-        <button type="button" class="ms-x" data-ms-remove="${esc(v)}" title="移除">${icon('x', 10)}</button>
+        <button type="button" class="ms-x" data-ms-remove="${esc(v)}" title="${esc(rqI18n.t('移除'))}">${icon('x', 10)}</button>
       </span>`).join('')
-    inlineQ.placeholder = selected.length ? '' : (conf.placeholder ?? '搜索并选择，可多选')
+    inlineQ.placeholder = selected.length ? '' : (conf.placeholder ?? rqI18n.t('搜索并选择，可多选'))
     chipsEl.querySelectorAll('[data-ms-remove]').forEach((btn) => {
       btn.onclick = (e) => {
         e.stopPropagation()
@@ -881,11 +937,18 @@ function mountMultiPicker(picker, conf) {
   }
 
   const openMenu = () => {
-    picker.classList.add('open')
+    openPicker(picker, () => positionPickerMenu(box, menu))
     renderList(inlineQ.value)
     setTimeout(() => inlineQ.focus(), 0)
   }
-  box.onclick = () => { picker.classList.contains('open') ? picker.classList.remove('open') : openMenu() }
+  // 点击输入框不收起（B4）：此前点在搜索框上会切换成收起，「框内输入即过滤」的交互被打断
+  box.onclick = (e) => {
+    if (e.target === inlineQ) {
+      if (!picker.classList.contains('open')) openMenu()
+      return
+    }
+    picker.classList.contains('open') ? closePicker(picker) : openMenu()
+  }
   inlineQ.oninput = () => renderList(inlineQ.value)
   picker.querySelector('[data-ss-menu]').onclick = (e) => e.stopPropagation()
   renderChips()

@@ -9,7 +9,7 @@ import { AppRegistryService } from '../../../plugin-app/src/index.ts'
 import { DelegationError } from '../../../plugin-authn/src/index.ts'
 import { t } from '../../../platform-i18n/src/index.ts'
 import type { ConsoleRouteDeps } from './deps.ts'
-import type { HttpExchange } from '../../../platform-core/src/index.ts'
+import { MCP_SERVER_NAME, type HttpExchange } from '../../../platform-core/src/index.ts'
 
 export interface AuthnRouteDeps extends ConsoleRouteDeps {
   /** 自助 MCP 配置的回调 URL 组装（实现留 index.ts，与 onboarding-prompt 同源） */
@@ -167,7 +167,7 @@ export function registerAuthnRoutes(ctx: Context, deps: AuthnRouteDeps): void {
       expiresAt: record.expiresAt,
       config: {
         mcpServers: {
-          'ybk-aios': {
+          [MCP_SERVER_NAME]: {
             type: 'http',
             url: `${origin}/mcp`,
             headers: { Authorization: `Bearer ${token}` },

@@ -682,5 +682,10 @@
   "v{version} 资源包重传（{storage}{size}）": "v{version} package re-uploaded ({storage}{size})",
   "调用方与 Agent「{name}」无归属关系（非负责人 / 绑定用户 / 归属组织成员 / 管理员），已拒绝并留痕": "The caller has no relationship with Agent \"{name}\" (not its owner, a bound user, a member of its organization, or an administrator); the request was denied and recorded",
   "调用方与被调员工无归属关系（非负责人 / 绑定用户 / 归属组织成员 / 管理员），本次协作拒绝并留痕": "The caller has no relationship with the target employee (not its owner, a bound user, a member of its organization, or an administrator); this collaboration request was denied and recorded",
-  "个人接入令牌仅限员工本人签发，机器凭证请使用 client-credentials 短时令牌": "Personal access tokens can only be issued by the employee themselves; machine credentials should use short-lived client-credentials tokens"
+  "个人接入令牌仅限员工本人签发，机器凭证请使用 client-credentials 短时令牌": "Personal access tokens can only be issued by the employee themselves; machine credentials should use short-lived client-credentials tokens",
+  "机器凭证未绑定 Agent 或应用资源，无自有计量主体": "The machine credential is not bound to an Agent or app resource, so it has no metering subject of its own",
+  "事件 org={org} 超出绑定{kind}组织（{orgId}）": "Event org={org} is outside the organization of the bound {kind} ({orgId})",
+  "应用": "app",
+  "机器主体（{refType}）暂不支持凭证提报：本能力面向 Agent 与应用的机器身份（refType=agent / app）": "Machine principals ({refType}) cannot report usage with credentials yet: this capability targets Agent and app machine identities (refType=agent / app)",
+  "本 {kind} 尚未获取该资产，使用凭证被拒：先完成获取（skill 走 install/download；MCP 走权限组绑定），再提报": "This {kind} has not acquired the asset yet; the credential was rejected: acquire it first (skill via install/download; MCP via permission group binding), then report"
 }

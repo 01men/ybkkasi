@@ -466,7 +466,7 @@ const PLUGINS = [
       'POST /api/panel/mfg/evaluate（panel.config.write；执行真实模型评估产出 live 报告——报告不构成放行）',
       'POST /api/panel/mfg/releases（panel.config.write；审核人签署放行）· DELETE /api/panel/mfg/releases/:skillId（panel.config.write；撤回放行）',
     ],
-    tools: ['panel_agents_list', 'panel_msg_send', 'panel_task_create', 'panel_task_transition', 'panel_scene_diag', 'panel_widget_data', 'panel_agent_invoke', 'panel_board_digest', 'panel_skill_invoke', 'panel_mfg_tools_list', 'panel_mfg_tool_run', 'panel_mfg_roadmap'],
+    tools: ['panel_agents_list', 'panel_msg_send', 'panel_task_create', 'panel_task_transition', 'panel_scene_diag', 'panel_widget_data', 'panel_demo_import', 'panel_agent_invoke', 'panel_board_digest', 'panel_skill_invoke', 'panel_mfg_tools_list', 'panel_mfg_tool_run', 'panel_mfg_roadmap'],
     ui: {
       routes: ['/panel/（独立零构建 SPA：IAW 顶栏/六空间导航/会话执行卡/任务泳道/场景图谱/制造工具箱）'],
       menus: [{ group: '总览', items: ['行业 AI 工作台（/panel/ 外链入口）'] }],
@@ -474,7 +474,7 @@ const PLUGINS = [
   },
   {
     dir: 'flow-core', id: 'dsh-plugin-flow-core', label: '事务流引擎（TF 编排/模板库/SLA/甘特）',
-    depends: ['dsh-plugin-platform-core', 'dsh-plugin-iam'], permissions: ['flow.read', 'flow.write', 'flow.admin'],
+    depends: ['dsh-plugin-platform-core', 'dsh-plugin-iam', 'dsh-plugin-audit'], permissions: ['flow.read', 'flow.write', 'flow.admin'],
     services: [
       ['flow', 'ctx.flow', '事务流引擎：TF CRUD + 步骤状态机（人/Agent/网关）+ 模板库 + SLA/进度（IAW 3-1..3-4）'],
     ],

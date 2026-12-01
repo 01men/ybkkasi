@@ -6,16 +6,30 @@
  * 口径固定为 11 项：财务 / 行政 / 人事 / 销售 / 运营 / 战略 / 生产 / 研发 / 质量 / 制造 / 其他。
  *
  * 遗留分类（旧 Skill 市场的「办公提效/研发效能/…」、外部导入的「人力资源/合作方·…」等）
- * 经 LEGACY_CATEGORY_MAP 对齐到标准项；对齐时原分类值保留进 tags，不丢信息
- * （迁移脚本 scripts/align-asset-categories.mjs 与写入侧 normalize 共用本表）。
+ * 经 LEGACY_CATEGORY_MAP 对齐到标准项；对齐时原分类值由调用方写入 legacyTags 留痕，不丢信息。
+ *
+ * 单一事实源（B7，2026-12-01）：本表是唯一出处。迁移脚本 scripts/align-asset-categories.mjs 直接
+ * import 本文件（Node 原生 strip-types），不再内联复制；前端 taxonomy.js 运行在浏览器无法 import，
+ * 是唯一允许的副本，由 selftest 逐项比对防漂移。
  */
 
 export const ASSET_CATEGORIES = ['财务', '行政', '人事', '销售', '运营', '战略', '生产', '研发', '质量', '制造', '其他'] as const
 
 export type AssetCategory = (typeof ASSET_CATEGORIES)[number]
 
-/** 未声明 / 无法对齐时的兜底分类。 */
+/** 有分类意图但无法归类（未知自定义值、「合作方·…」前缀）时的兜底分类。 */
 export const DEFAULT_ASSET_CATEGORY: AssetCategory = '其他'
+
+/**
+ * 未标注（B7）：完全没给分类时的归一结果。与「其他」区分开——此前空值与未知值一律落「其他」，
+ * 「其他」里混进了大量根本没标注的资产，按分类盘点时失真。
+ * 是合法的落库值（再次归一保持原样，不会漂成「其他」），但不是标准类目：筛选项只在数据里
+ * 存在未标注资产时才出现（见 withLegacyCategories）。
+ */
+export const UNCATEGORIZED_LABEL = '未标注'
+
+/** 归一结果：标准类目，或「未标注」。 */
+export type NormalizedCategory = AssetCategory | typeof UNCATEGORIZED_LABEL
 
 /**
  * 遗留分类 → 标准分类对齐表。键为历史上出现过的分类原值（精确匹配，去首尾空白）；
@@ -69,38 +83,59 @@ export function isAssetCategory(value: unknown): value is AssetCategory {
   return typeof value === 'string' && (ASSET_CATEGORIES as readonly string[]).includes(value)
 }
 
+/** 是否「未标注」。 */
+export function isUncategorized(value: unknown): boolean {
+  return typeof value === 'string' && value.trim() === UNCATEGORIZED_LABEL
+}
+
+/** 是否合法的落库分类值（标准类目或「未标注」）。 */
+export function isSettledCategory(value: unknown): value is NormalizedCategory {
+  return isAssetCategory(value) || isUncategorized(value)
+}
+
 /**
- * 把任意分类输入对齐到标准分类：标准值原样返回；遗留值查表；「合作方·…」统一落「其他」；
- * 其余（空值 / 未知自定义值）回落 DEFAULT_ASSET_CATEGORY。
+ * 把任意分类输入对齐到标准分类：空值 →「未标注」；「未标注」原样；标准值原样；遗留值查表；
+ * 「合作方·…」与其余未知自定义值 →「其他」。
  */
-export function normalizeAssetCategory(value: unknown): AssetCategory {
+export function normalizeAssetCategory(value: unknown): NormalizedCategory {
   const text = String(value ?? '').trim()
-  if (!text) return DEFAULT_ASSET_CATEGORY
-  if (isAssetCategory(text)) return text
+  if (!text) return UNCATEGORIZED_LABEL
+  if (isSettledCategory(text)) return text
   if (LEGACY_CATEGORY_MAP[text]) return LEGACY_CATEGORY_MAP[text]!
-  if (text.startsWith('合作方')) return DEFAULT_ASSET_CATEGORY
   return DEFAULT_ASSET_CATEGORY
 }
 
-/**
- * 分类对齐（写入侧 / 迁移共用）：返回对齐后的分类，以及需要并入 tags 的原值
- * （仅当原值非空且不是标准分类时才保留，避免 tags 里出现与分类重复的词）。
- */
-export function alignAssetCategory(value: unknown, tags: readonly string[] = []): { category: AssetCategory; tags: string[] } {
-  const original = String(value ?? '').trim()
-  const category = normalizeAssetCategory(original)
-  const nextTags = [...tags]
-  if (original && !isAssetCategory(original) && !nextTags.includes(original)) nextTags.push(original)
-  return { category, tags: nextTags }
+/** 是否遗留分类名（对齐表的键）——迁移脚本据此把混进 tags 的旧分类名挪到 legacyTags。 */
+export function isLegacyCategoryLabel(value: unknown): boolean {
+  const text = String(value ?? '').trim()
+  return text !== '' && !isSettledCategory(text) && Object.hasOwn(LEGACY_CATEGORY_MAP, text)
 }
 
-/** 标准分类列表（标准项在前）外加数据里仍存在的遗留值（保证旧记录在筛选条可见）。 */
+/**
+ * 分类对齐（写入侧）：返回对齐后的分类、原样的标签，以及需要留痕的原分类值。
+ * B6（2026-12-01）：非标准原值不再塞回 tags——此前对齐时把「办公提效」这类旧分类名当作标签写进
+ * tags，标签区混入分类名、搜索标签会命中分类别名；现改由调用方写入 legacyTags 字段留痕。
+ * 原值为空或已是合法落库值时 legacy 为 undefined。
+ */
+export function alignAssetCategory(value: unknown, tags: readonly string[] = []): { category: NormalizedCategory; tags: string[]; legacy?: string } {
+  const original = String(value ?? '').trim()
+  const category = normalizeAssetCategory(original)
+  return {
+    category,
+    tags: [...tags],
+    ...(original && !isSettledCategory(original) ? { legacy: original } : {}),
+  }
+}
+
+/** 筛选条：标准类目在前；数据里存在未标注资产时附「未标注」；其后是仍存在的遗留值（旧记录迁移前可筛）。 */
 export function withLegacyCategories(found: Iterable<unknown>): string[] {
+  let hasUncategorized = false
   const extras: string[] = []
   for (const item of found) {
     const text = String(item ?? '').trim()
     if (!text || isAssetCategory(text) || extras.includes(text)) continue
-    extras.push(text)
+    if (isUncategorized(text)) hasUncategorized = true
+    else extras.push(text)
   }
-  return [...ASSET_CATEGORIES, ...extras]
+  return [...ASSET_CATEGORIES, ...(hasUncategorized ? [UNCATEGORIZED_LABEL] : []), ...extras]
 }

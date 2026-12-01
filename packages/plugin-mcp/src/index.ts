@@ -123,7 +123,7 @@ export interface McpServiceRecord extends RecordBase {
   slug: string
   description: string
   icon: string
-  /** 业务分类（各资产板块统一口径 ASSET_CATEGORIES；缺省「其他」，存量记录读侧回落）。 */
+  /** 业务分类（各资产板块统一口径 ASSET_CATEGORIES；写入侧经 normalizeAssetCategory 归一，未给则落「未标注」，B7）。 */
   category?: string
   endpoint: string
   transport: 'stdio' | 'sse' | 'http'
@@ -466,7 +466,7 @@ export class McpService extends Service {
     slug?: string
     description?: string
     icon?: string
-    /** 业务分类（各资产板块统一口径）；非法/缺省值归一化为「其他」。 */
+    /** 业务分类（各资产板块统一口径）；写入侧归一——未给则「未标注」，非法值归一化为「其他」（B7）。 */
     category?: string
     endpoint?: string
     transport?: McpServiceRecord['transport']
