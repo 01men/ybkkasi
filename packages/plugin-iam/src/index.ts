@@ -313,6 +313,9 @@ export const PermissionCatalog: Array<{ point: string; label: string; group: str
   { point: 'nas.fs.use', label: 'NAS 成员文件访问（在资产可达与数据权限范围内读写文件）', group: 'NAS 存储' },
   // 资产归属与授权底座（C1，2026-12-01）：成员盘点本人名下资产、变更归属、授权给部门 / 成员、下线
   { point: 'asset.self', label: '盘点与维护本人名下资产（归属 / 授权 / 下线）', group: '资产归属' },
+  // 资产自助入驻（C4，2026-12-01）：登录态提交入驻申请、查看与领取本人申请；公开通道不设权限点
+  //（凭一次性领取码），审批与负责人确认走 approval.decide
+  { point: 'asset.intake', label: '资产自助入驻（提交入驻申请、查看与领取本人申请）', group: '资产归属' },
   { point: 'agent.read', label: '查看 Agent', group: 'Agent 本体' },
   { point: 'agent.write', label: '管理 Agent', group: 'Agent 本体' },
   { point: 'agent.approve', label: '审批 Agent 上线', group: 'Agent 本体' },
@@ -386,10 +389,11 @@ export const BuiltinRoles: Array<Omit<RoleRecord, 'id' | 'createdAt' | 'updatedA
   // + asset.self（C1 2026-12-01）：资产归属与授权自助面（盘点 / 授权 / 指定负责人 / 下线）的入口权限点，
   //   资源管理员经同一入口以各域管理员口径执行（asset.* 不被 mcp.* / skill.* 等域内通配覆盖）
   { code: 'resource_admin', name: '资源管理员', builtin: true, description: '管理 MCP/Skill/Agent/应用/NAS/连接器资源与数据要素', permissions: ['console.login', 'mcp.*', 'skill.*', 'agent.*', 'app.*', 'nas.*', 'authn.oidc.*', 'connector.*', 'resource.dataset.write', 'panel.read', 'flow.read', 'approval.read', 'modelgw.read', 'exec.read', 'workforce.read', 'asset.self'] },
-  { code: 'developer', name: '开发者', builtin: true, description: '提交与调试资源（应用限自身 owner 范围，服务端校验）', permissions: ['console.login', 'iam.user.read', 'iam.org.read', 'mcp.service.read', 'mcp.invoke', 'skill.read', 'skill.submit', 'skill.install', 'agent.read', 'agent.write', 'app.read', 'app.write', 'nas.read', 'nas.fs.use', 'asset.self', 'connector.catalog.read', 'connector.connection.read', 'connector.invoke', 'exec.read', 'exec.write'] },
+  { code: 'developer', name: '开发者', builtin: true, description: '提交与调试资源（应用限自身 owner 范围，服务端校验）', permissions: ['console.login', 'iam.user.read', 'iam.org.read', 'mcp.service.read', 'mcp.invoke', 'skill.read', 'skill.submit', 'skill.install', 'agent.read', 'agent.write', 'app.read', 'app.write', 'nas.read', 'nas.fs.use', 'asset.self', 'asset.intake', 'connector.catalog.read', 'connector.connection.read', 'connector.invoke', 'exec.read', 'exec.write'] },
   // member 补 skill.submit + asset.self + nas.fs.use（C1/C2/C3，2026-12-01）：员工可提交与维护本人名下 Skill
   // （上架仍须两级审批）、盘点本人资产、在数据权限范围内访问 NAS 文件
-  { code: 'member', name: '普通用户', builtin: true, description: '浏览市场与可用资源，维护本人名下资产', permissions: ['console.login', 'skill.read', 'skill.submit', 'skill.install', 'asset.self', 'nas.fs.use', 'agent.read', 'app.read', 'panel.read', 'panel.write', 'panel.task.write', 'scenegraph.read', 'flow.read', 'flow.write', 'exec.read', 'exec.write'] },
+  // + asset.intake（C4）：登录态提交资产入驻申请
+  { code: 'member', name: '普通用户', builtin: true, description: '浏览市场与可用资源，维护本人名下资产', permissions: ['console.login', 'skill.read', 'skill.submit', 'skill.install', 'asset.self', 'asset.intake', 'nas.fs.use', 'agent.read', 'app.read', 'panel.read', 'panel.write', 'panel.task.write', 'scenegraph.read', 'flow.read', 'flow.write', 'exec.read', 'exec.write'] },
   { code: 'auditor', name: '审计员（只读）', builtin: true, description: '全平台只读审计', permissions: ['console.login', 'iam.org.read', 'iam.user.read', 'authn.principal.read', 'authn.oidc.read', 'mcp.service.read', 'skill.read', 'agent.read', 'app.read', 'nas.read', 'audit.read', 'approval.read', 'connector.runs.read', 'connector.connection.read', 'exec.read'] },
 ]
 
@@ -406,7 +410,7 @@ export const BUILTIN_ROLE_MIGRATION: Record<string, string[]> = {
   resource_admin: ['connector.gateway.write', 'connector.catalog.read', 'connector.connection.read', 'connector.connection.write', 'connector.invoke', 'connector.permgroup.write', 'connector.runs.read', 'resource.dataset.write', 'flow.admin', 'panel.read', 'flow.read', 'modelgw.read', 'exec.read', 'asset.self'],
   // developer 补 agent.write：与 app.write 对称——开发者应能注册/提报更新 Agent（2026-08 修复"总是报没有 agent.write 权限"）
   // + exec.read/exec.write（2026-10-14）：开发者可在执行中枢查看与操作自己发起的任务
-  developer: ['connector.catalog.read', 'connector.connection.read', 'connector.invoke', 'agent.write', 'panel.read', 'scenegraph.read', 'flow.read', 'exec.read', 'exec.write', 'nas.fs.use', 'asset.self'],
+  developer: ['connector.catalog.read', 'connector.connection.read', 'connector.invoke', 'agent.write', 'panel.read', 'scenegraph.read', 'flow.read', 'exec.read', 'exec.write', 'nas.fs.use', 'asset.self', 'asset.intake'],
   // auditor 补 nas.authz.read：审计员可查看 NAS 数据权限规则与判定留痕（dev-plan-nas-authz §2.3）
   // + exec.read（2026-10-14）：执行中枢任务/唤醒留痕纳入只读审计面
   auditor: ['connector.runs.read', 'connector.connection.read', 'nas.authz.read', 'panel.read', 'scenegraph.read', 'flow.read', 'exec.read'],
@@ -414,7 +418,8 @@ export const BUILTIN_ROLE_MIGRATION: Record<string, string[]> = {
   // 存量库经迁移补点，新装库直接来自 BuiltinRoles 定义（两处必须同步）
   // + exec.read/exec.write（2026-10-14）：普通用户可在执行中枢发起/查看自己的任务
   // + skill.submit / asset.self / nas.fs.use（2026-12-01，C1/C2/C3）：提交与维护本人 Skill、盘点本人资产、成员文件访问
-  member: ['panel.read', 'panel.write', 'panel.task.write', 'scenegraph.read', 'flow.read', 'flow.write', 'exec.read', 'exec.write', 'skill.submit', 'skill.install', 'asset.self', 'nas.fs.use'],
+  // + asset.intake（C4）：登录态提交资产入驻申请
+  member: ['panel.read', 'panel.write', 'panel.task.write', 'scenegraph.read', 'flow.read', 'flow.write', 'exec.read', 'exec.write', 'skill.submit', 'skill.install', 'asset.self', 'asset.intake', 'nas.fs.use'],
   // org_admin 增 exec.*（2026-10-14）：本组织执行中枢全权（读/写/运维 tick，与 iam.* 通配同口径）
   // scenegraph.activate 摘除（E-06）：全仓无消费死点（见 PermissionCatalog 内注）
   // + workforce.*（W 批次 2026-10-15）：本组织数字员工域全权（运维面 workforce.admin 与 exec.admin 同口径）

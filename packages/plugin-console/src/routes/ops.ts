@@ -111,11 +111,24 @@ export function registerOpsRoutes(ctx: Context, deps: ConsoleRouteDeps): void {
   }
 
   guarded('POST', '/api/usage/record', 'usage.write', (exchange) => {
-    const input = body<{ org: string; subject: string; principal: string; resource: string; meters: Array<{ key: string; value: number; unit: string }>; tenant_id?: string; trace_id?: string; idempotency_key?: string }>(exchange)
+    const input = body<{ org: string; subject: string; principal: string; resource: string; meters: Array<{ key: string; value: number; unit: string }>; tenant_id?: string; trace_id?: string; idempotency_key?: string; source?: string }>(exchange)
     if (!assertUsageSubjectOwnership(exchange, caller(exchange), input)) return
-    const event = ctx.usage.record(input)
+    // C6：经此路由入账的一律标记 self-report（调用方自报的 source 不采信）——员工排行的自报约束据此判定
+    const { source: _ignored, ...rest } = input
+    void _ignored
+    const event = ctx.usage.record({ ...rest, source: 'self-report' })
     changeLog(exchange, 'usage.record', 'usage_event', event.event_id, event.resource, t('{meters} charge={cents}分', { meters: event.meters.map((meter) => `${meter.key}=${meter.value}`).join(','), cents: event.pricing.charge_cents }))
     return event
+  })
+
+  // 员工使用排行（C6）：个人 / 团队（成员所在一级部门）两口径；归因只认平台台账，自报按主体 × 日设上限
+  guarded('GET', '/api/usage/leaderboard', 'usage.read', (exchange) => {
+    return ctx.usage.leaderboard({
+      ...(exchange.query.get('days') ? { days: Number(exchange.query.get('days')) } : {}),
+      ...(exchange.query.get('by') === 'team' ? { by: 'team' } : { by: 'individual' }),
+      ...(exchange.query.get('limit') ? { limit: Number(exchange.query.get('limit')) } : {}),
+      ...(exchange.query.get('to') ? { to: exchange.query.get('to')! } : {}),
+    })
   })
 
   // -- 全员工作台 / 效果回传（WP-04/A3 + WP-07/D1） ---------------------------------

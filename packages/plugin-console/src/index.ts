@@ -41,6 +41,7 @@ import { registerOpsRoutes } from './routes/ops.ts'
 import { registerUsageRoutes } from './routes/usage.ts'
 import { registerFleetRoutes } from './routes/fleet.ts'
 import { registerAssetScopeRoutes } from './routes/asset-scope.ts'
+import { registerIntakeRoutes } from './routes/intake.ts'
 import { registerBridgeRoutes } from './routes/bridge.ts'
 
 export const name = 'console'
@@ -95,6 +96,11 @@ export const PUBLIC_PATHS = new Set([
   // 演示态标记（DEMO_MODE=1，公开只回一个布尔 + 访客名）：前端据此显示「演示模式·只读」横幅
   // 并隐藏写操作按钮。不泄露任何业务数据——主体信息与 demo-mode.ts 常量一致。
   '/api/platform/demo',
+  // 资产自助入驻公开通道（C4，2026-12-01）：apply 匿名可提交（限流 + 去重 + 全局待审上限）；
+  // status / claim 自带「申请编号 + 一次性领取码」校验（领取码只存哈希，不符一律 401，不回凭证）
+  '/api/intake/apply',
+  '/api/intake/status',
+  '/api/intake/claim',
 ])
 
 /** 动态路径的公开前缀（OIDC 授权页查询：仅回显客户端名/scope，不泄露 redirect_uri）。
@@ -122,6 +128,8 @@ export const PUBLIC_DOCS = new Set([
   'app-sso-integration.md',
   'app-org-sync.md',
   'app-rbac-guide.md',
+  // 资产自助入驻指引（C4，2026-12-01）：面向还没有平台账号的资产提供方，配公开通道 /api/intake/*
+  'asset-intake-guide.md',
 ])
 
 /** 从请求头推导对外基址（钉钉等真实 IdP 的 redirect_uri 需绝对 URL；反代场景优先 x-forwarded-*）。 */
@@ -409,6 +417,8 @@ export function apply(ctx: Context) {
   registerFleetRoutes(ctx, { http, guarded, body, changeLog, caller })
   // -- 资产归属与授权底座（C1）：成员视角的资产自助面 ----------------------------------
   registerAssetScopeRoutes(ctx, { http, guarded, body, changeLog, caller })
+  // 资产自助入驻（C4）：公开通道（apply / status / claim）+ 登录态通道 + 审批执行器
+  registerIntakeRoutes(ctx, { http, guarded, body, changeLog, caller })
   registerBridgeRoutes(ctx, { http, guarded, body, changeLog, caller })
 
   // -- MCP 服务级数据面（W2-T3 契约 §7/§8）：POST /mcp/services/:slug（+/mcp/s/:id 别名），

@@ -68,6 +68,7 @@ const renderConnections = lazy('./pages/connections.js', 'renderConnections')
 const renderGateway = lazy('./pages/gateway.js', 'renderGateway')
 const renderUsage = lazy('./pages/usage.js', 'renderUsage')
 const renderAccess = lazy('./pages/access.js', 'renderAccess')
+const renderIntake = lazy('./pages/intake.js', 'renderIntake')
 const renderMe = lazy('./pages/me.js', 'renderMe')
 const renderOauthAuthorize = lazy('./pages/oauth.js', 'renderOauthAuthorize')
 const renderOauthError = lazy('./pages/oauth.js', 'renderOauthError')
@@ -94,6 +95,8 @@ const NAV = [
     { path: '#/mcp', label: 'MCP 服务', icon: 'plug', perm: 'mcp.service.read' },
     // 个人接入令牌与 MCP 调用配置（归属 MCP 服务板块：配置的是本平台 /mcp 工具面的接入）
     { path: '#/me', label: '我的接入', icon: 'user', perm: 'console.login' },
+    // 资产自助入驻（C4）：登录态提交入驻申请、跟踪进度、领取凭证；审批人在此确认负责人
+    { path: '#/intake', label: '自助入驻', icon: 'boxes', perm: 'asset.intake' },
     { path: '#/nas', label: 'NAS 存储', icon: 'server', perm: 'nas.read' },
     { path: '#/connectors', label: '连接器', icon: 'plug', perm: 'connector.catalog.read' },
   ] },
@@ -216,6 +219,7 @@ function navigate() {
     gateway: renderGateway,
     usage: renderUsage,
     access: renderAccess,
+    intake: renderIntake,
     me: renderMe,
   }
   const builder = builders[page] ?? renderDashboard

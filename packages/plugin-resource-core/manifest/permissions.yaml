@@ -2,3 +2,5 @@
 plugin: dsh-plugin-resource-core
 points:
   - asset.self
+  # 资产自助入驻（C4）：登录态提交入驻申请、查看与领取本人申请（路由在 plugin-console，点归属资产域）
+  - asset.intake

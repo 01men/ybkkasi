@@ -15,6 +15,10 @@ endpoints:
   - GET /api/assets/mine（asset.self；成员视角：按 owner / org / grant / public / admin 五桶归因盘点本人可用资产） · GET /api/assets/scope/options（asset.self；可授权的组织与成员候选）
   - GET /api/assets/:type/:id/access（asset.self；某资产对当前调用者的可用性与归因，拒绝 403 回显 decisionId） · GET/PUT /api/assets/:type/:id/org（asset.self；归属组织查询 / 变更，负责人限本人部门或平台直属） · PUT /api/assets/:type/:id/owner（asset.self；管理员指定负责人）
   - GET/POST /api/assets/:type/:id/grants（asset.self；单独授权明细 / 新增授权给部门或成员） · DELETE /api/assets/:type/:id/grants/:grantId（asset.self；撤销授权） · POST /api/assets/:type/:id/offline（asset.self；负责人或管理员下线 / 弃用）
+  - GET /api/assets/:type/:id/consumers?days=（asset.self；消费方视图：负责人 / 管理员视角按主体归集窗口内用量，agent 类型反向给出其消费清单，skill 附已安装 Agent，mcp 附授权主体）
+  - POST /api/intake/apply（公开；资产自助入驻匿名申请：白名单入参 + 限流 + 同名去重，返回 applyId 与一次性领取码） · POST /api/intake/status（公开自校验；applyId + 领取码查进度，不回凭证） · POST /api/intake/claim（公开自校验；审批通过后一次性领取机器凭证，重放 409 / 过期 410）
+  - POST /api/intake/mine（asset.intake；登录态提交入驻申请，负责人为本人） · GET /api/intake/mine（asset.intake；本人申请列表） · POST /api/intake/mine/:id/claim（asset.intake；本人一次性领取凭证）
+  - GET /api/intake/applications?status=（approval.read；入驻申请清单，审批人面） · PUT /api/intake/applications/:id/owner（approval.decide；审批前确认入驻负责人，公开单不采信自填账号）
   - GET /api/skills/usage-heatmap（技能热力图：skill × 日 使用矩阵）
   - GET /api/fleet/ledger?type=&search=（usage.read；设计适配 5.2 六类资产统一台账：health/lifecycle/grayPercent/calls30d/tokens30d/cost30d/usageReports30d/trend[14]/dau/autonomy——usage 事件真实聚合，无数据 0/空数组）
   - POST /api/assets/usage-reports（usage.write；资产使用凭证提报：Agent 使用 skill/MCP 后主动上报使用事实，机器主体须已获取该资产——skill install/download、mcp 权限组，幂等键防重，2026-10-31） · GET /api/assets/usage-reports?assetType=&assetKey=&agentId=&from=&to=&limit=（usage.read；凭证流水查询/经营对账）
@@ -42,7 +46,7 @@ endpoints:
   - GET /api/market/installed · GET /api/market/prompts · POST /api/market/prompts/use（已装清单/提示词市场） · POST /api/market/sandbox-check（沙箱预检）
   - GET/POST /api/modelgw/models · DELETE /api/modelgw/models/:id（模型登记治理，panel.config.write）
   - POST /api/modelgw/invoke（网关统一调用入口） · POST /api/modelgw/channel-groups/:id/invoke（渠道组定向调用）
-  - POST /api/usage/record（写入计量） · GET /api/usage/events（事件流水） · GET /api/usage/totals（聚合） · GET /api/usage/recent（最近条目）
+  - POST /api/usage/record（写入计量；source 恒标 self-report） · GET /api/usage/events（事件流水） · GET /api/usage/totals（聚合） · GET /api/usage/recent（最近条目） · GET /api/usage/leaderboard?days=&by=individual|team（usage.read；员工使用排行：归因只认平台台账，自报按主体 × 日设上限）
   - POST /api/usage/reconcile（对账） · POST /api/usage/replay（重放） · GET/PUT /api/usage/price-book（价格册）
   - GET /api/usage/dead-letters · POST /api/usage/dead-letters/retry（死信查询/重投） · POST /api/usage/feedback（采纳率反馈） · PUT /api/usage/capability-grants（能力授予）
   - GET /api/bus/dead-letters · POST /api/bus/dead-letters/retry（总线死信查询/逐条重投，QA C-03；usage.admin）

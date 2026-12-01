@@ -116,6 +116,7 @@ export async function renderApprovals(content, params, ctx) {
           ${riskPill(approval.riskLevel)}
         </div>
         ${reason ? `<p style="margin-top:12px;background:var(--surface-2);border-radius:8px;padding:12px 14px;font-size:13px;line-height:1.65;color:var(--text-2)">${esc(reason)}</p>` : ''}
+        ${approval.kind === 'asset.intake' ? intakeSummary(approval) : ''}
       </div>
 
       <div style="padding:16px 20px">
@@ -217,6 +218,20 @@ function pickReason(payload) {
   return typeof raw === 'string' && raw.trim() ? raw.trim() : null
 }
 
+/** 资产自助入驻单（kind=asset.intake）的结构化摘要：全部字段经 esc 转义；负责人在「自助入驻 → 待审申请」确认。 */
+function intakeSummary(approval) {
+  const p = approval.payload ?? {}
+  const row = (label, value) => value ? `<div style="display:flex;gap:8px;font-size:13px;line-height:1.7"><span class="fs-12 text-3" style="width:64px;flex-shrink:0">${esc(rqI18n.t(label))}</span><span style="min-width:0;word-break:break-word">${esc(String(value))}</span></div>` : ''
+  return `
+      <div style="margin-top:12px;border:1px solid var(--border);border-radius:8px;padding:12px 14px">
+        <div class="micro-label" style="margin-bottom:6px">${icon('boxes', 13)} ${esc(rqI18n.t('入驻申请摘要'))}</div>
+        ${row('类型', p.kind)}${row('名称', p.name)}${row('申请人', p.applicant)}${row('联系方式', p.contact)}${row('通道', p.channel === 'public' ? rqI18n.t('公开通道') : p.channel === 'member' ? rqI18n.t('登录态') : '')}
+        ${row('模型', p.model)}${row('服务地址', p.endpoint)}${row('工具数', p.tools)}${row('应用类型', p.appType)}
+        <div class="fs-12 text-3" style="margin-top:6px">${esc(rqI18n.t('公开申请的联系方式不是账号：负责人在「自助入驻 → 待审申请」确认后再裁决；未确认即通过则由审批人代管。'))}
+          <a href="#/intake?tab=review" class="mono">${esc(rqI18n.t('去确认负责人'))}</a></div>
+      </div>`
+}
+
 function decisionTitle(status) {
   return rqI18n.t({ approved: '审批通过', executed: '审批通过并已执行', rejected: '已驳回', failed: '审批通过但执行失败', superseded: '已自动收口（同目标审批单已执行）' }[status] ?? status)
 }
@@ -302,5 +317,6 @@ function kindLabel(kind) {
     'agent.online': 'Agent 上线', 'agent.offline': 'Agent 下线',
     'app.online': '应用发布', 'app.offline': '应用下架',
     'mcp.offline': 'MCP 下线',
+    'asset.intake': '资产自助入驻',
   }[kind] ?? kind
 }

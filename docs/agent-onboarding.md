@@ -323,6 +323,42 @@ approve --> 单据 executed --> Agent online（执行器 approval-center）`。
 
 ---
 
+## 附三：自助闭环——盘点 → 取用 → 维护 → 提报（2026-12-01）
+
+接入之后，Agent 凭自身机器凭证就能把「用平台上的资产、维护自己名下的 Skill、提报运营数据」跑成闭环，
+不必再找人代操作。全部经 `POST /mcp` 的 `tools/call`（`/api/tools/execute` 是控制台会话的 REST 工具桥，
+Agent 凭证默认 scopes 不含 `console.login`，走不了）：
+
+```bash
+# 统一形态；<token> 是机器凭证换来的令牌
+curl -s -X POST https://<平台地址>/mcp -H "Authorization: Bearer <token>" -H 'content-type: application/json' \
+  -d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"<工具名>","arguments":{...}}}'
+```
+
+| 环节 | 工具 | 说明 |
+| --- | --- | --- |
+| **盘点** | `my_assets` | 按 owner / org / grant / public / admin 五桶归因，看自己能用哪些资产（public / admin 默认只计数，`details:true` 列全） |
+| | `asset_detail` `{"assetType","assetId"}` | 某资产对自己的可用性与归因（`relation` / `decisionId`） |
+| **取用** | `skill_search` `{"q"}` | 只返回本人可见的 Skill：组织受限项按归属组织（含兼任与上级部门链）收敛，未授权按不存在处理 |
+| | `skill_get` / `skill_package` `{"skillId"}` | 取 SKILL.md 全文 / skill.zip——取用自动计量，归因 `agent:<自身 id>`（不冒充个人） |
+| **维护** | `skill_mine` | 本人提交过的 Skill 与卡点（在途 / 已驳回及原因、最近版本的扫描发现） |
+| | `skill_update` `{"skillId","summary","tags",…}` | 改市场信息：标识与版本不变、不重走审批；仅作者本人 |
+| | `skill_package_replace` `{"skillId","packageBase64","content"}` | 重传已发布版本的包：替换前强制重新静态扫描，阻断级直接拒绝、原包不动，警告级把风险等级升为高 |
+| **提报** | `agent_metrics_report` `{"agentId","dau","sessions"}` | 与第 2 步同口径；仅负责人 / 本人凭证 / 管理员可提报 |
+| | `agent_invoke` `{"agentId","message"}` | 点名调用其他员工（问答语义）：须与目标有归属关系——负责人 / 绑定用户 / 归属组织成员 / 被授权，无关组织被拒并留痕 |
+
+要点：
+
+- **归属即边界**。`asset.*` / `skill_*` 写操作在服务层按「负责人或该类型管理员」裁定，`agent_*` 管理操作按
+  「负责人 / 本人凭证 / 管理员」裁定；被拒时响应带 `decisionId`，这是归属裁决而不是权限点缺失——找资产负责人
+  授权（`asset_grant`）或申请归属变更，不要换身份硬闯。
+- **归属组织向下共享**。资产归属组织落在你所在部门的上级链上即可用（上级部门指定的资产对下级可用，反之不可见）；
+  平台直属（根组织）的资产只对根组织直接成员开放。
+- **没有平台账号的提供方**走公开通道入驻：`/api/intake/apply`（匿名申请 → 审批 → 一次性领取凭证），
+  见 [`asset-intake-guide.md`](./asset-intake-guide.md)。
+
+---
+
 ## 附：2026-10-22 治理属性收敛
 
 Agent 白名单已移除 `systemPromptVersion`（系统提示词版本）。上线门禁只剩：

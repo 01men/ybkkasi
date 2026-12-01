@@ -106,7 +106,15 @@ export interface UsageEvent {
   resource: string
   meters: UsageMeter[]
   pricing: UsagePricingSnapshot
+  /**
+   * 记录来源（C6 additive，2026-12-01）：platform=平台内部计量（模型网关 / 取用 / 协作等）、
+   * self-report=经 POST /api/usage/record 自报、sync=受信同步通道。缺省不下发（存量行），
+   * 消费方按幂等键前缀等历史口径兜底；员工排行的自报约束以此字段为准。
+   */
+  source?: UsageEventSource
 }
+
+export type UsageEventSource = 'platform' | 'self-report' | 'sync'
 
 /** 计量事件登记入参（schema 校验后由 record() 补全派生字段）。 */
 export interface UsageRecordInput {
@@ -124,6 +132,8 @@ export interface UsageRecordInput {
   /** 幂等键：调用方自带（推荐，如 <producer>:<业务单号>）；缺省按主体+资源+窗口+序号生成。 */
   idempotency_key?: string
   occurred_at?: string
+  /** 记录来源（C6 additive）：缺省 platform；自报路由（POST /api/usage/record）传 self-report。 */
+  source?: UsageEventSource
   /**
    * 非计费便捷构造（D2 零价快照）：true 时要求该资源命中零费率价格簿规则，
    * 事件按 charge_cents=0 + rate.nonbillable=true 入账（反馈/知识等观测事件不污染计费口径）。
@@ -213,6 +223,8 @@ export class UsageService extends Service {
       invocation_id: "TEXT NOT NULL DEFAULT ''",
       // C4（A2A/UHP 协作面 additive）：跨员工协作链关联列——同上 additive-only 口径
       context_id: "TEXT NOT NULL DEFAULT ''",
+      // C6（2026-12-01 additive）：记录来源（platform / self-report / sync）——存量行缺省 ''，读侧按缺省容忍
+      source: "TEXT NOT NULL DEFAULT ''",
     }, { uniques: [['idempotency_key']], indexes: [['occurred_at'], ['principal'], ['tenant_id']] })
     // 存量库增量迁移（D3，幂等守护）：pragma table_info 探测无列才 ALTER——
     // 只 additive（NOT NULL 带默认值），不改既有列、不动索引与幂等键
@@ -225,6 +237,11 @@ export class UsageService extends Service {
     if (!usageColumns.some((column) => column.name === 'context_id')) {
       this.ctx.txnStore.run("ALTER TABLE usage_events ADD COLUMN context_id TEXT NOT NULL DEFAULT ''")
       this.ctx.logger('usage').info('usage_events 增量迁移：已补 context_id 列（A2A 跨员工协作链关联，C4 additive）')
+    }
+    // C6 存量库增量迁移：记录来源列（员工排行据此区分平台计量与自报）
+    if (!usageColumns.some((column) => column.name === 'source')) {
+      this.ctx.txnStore.run("ALTER TABLE usage_events ADD COLUMN source TEXT NOT NULL DEFAULT ''")
+      this.ctx.logger('usage').info('usage_events 增量迁移：已补 source 列（记录来源，C6 additive）')
     }
     // 消费水位（引擎级幂等）：同一消费方对同一事件只产生一次副作用——
     // replay()/死信重投不会造成 billing/audit 投影双计（评审实证缺陷的修复点）。
@@ -358,6 +375,8 @@ export class UsageService extends Service {
       principal: input.principal,
       resource: input.resource,
       meters: input.meters,
+      // C6（additive）：记录来源——内部调用缺省 platform，自报路由显式传 self-report
+      source: input.source ?? 'platform',
       pricing: {
         currency: price.currency,
         charge_cents: charge,
@@ -486,11 +505,13 @@ export class UsageService extends Service {
 
   // -- 查询 -----------------------------------------------------------------
 
-  query(filter: { tenant_id?: string; principal?: string; resource?: string; from?: string; to?: string; limit?: number } = {}): { total: number; items: UsageEvent[] } {
+  query(filter: { tenant_id?: string; principal?: string; subject?: string; resource?: string; from?: string; to?: string; limit?: number } = {}): { total: number; items: UsageEvent[] } {
     const conditions: string[] = []
     const params: Array<string | number> = []
     if (filter.tenant_id) { conditions.push('tenant_id = ?'); params.push(filter.tenant_id) }
     if (filter.principal) { conditions.push('principal = ?'); params.push(filter.principal) }
+    // C5（消费方视图）：按主体过滤——某 Agent 消费了哪些资源的反向清单
+    if (filter.subject) { conditions.push('subject = ?'); params.push(filter.subject) }
     if (filter.resource) { conditions.push('resource = ?'); params.push(filter.resource) }
     if (filter.from) { conditions.push('occurred_at >= ?'); params.push(filter.from) }
     if (filter.to) { conditions.push('occurred_at <= ?'); params.push(filter.to) }
@@ -515,6 +536,120 @@ export class UsageService extends Service {
       params,
     )[0] ?? { n: 0, charge: 0, cost: 0 }
     return { count: Number(row.n), charge_cents: Number(row.charge), cost_cents: Number(row.cost) }
+  }
+
+  /**
+   * 员工使用排行（C6，2026-12-01）：窗口内按主体归集使用量，归到成员个人（individual）或团队（team，成员所在的
+   * 一级部门）。此前没有按人看「谁在用」的口径，只能从 usage_events 手工拼。
+   *   - 归因只认平台记录的归属：user:<id> 主体按本人计（自报路由已限定只能申报本人主体）；agent:<id> / app:<id>
+   *     主体按资源登记的负责人归到成员，依据是资源台账（resourceCore），不读事件里自报的任何归属键；
+   *     资源没有负责人、负责人已停用、或主体无法解析的用量进 unmapped（不计入任何成员）；
+   *   - 自报约束：source=self-report 的事件按「主体 × 日」设上限（selfReportDailyCap，默认 2000），超出部分不计入
+   *     并在 capped 里列出——自报刷量不能把人顶上榜；platform / sync 来源不设上限；
+   *   - 存量未标注来源的行（source 列迁移前）按历史口径计且不设上限（capped 不会包含它们）；
+   *   - tokens = 各计量键名含 token 的米之和（tokens / input_tokens / output_tokens 等）。
+   */
+  leaderboard(options: { days?: number; by?: 'individual' | 'team'; limit?: number; selfReportDailyCap?: number; to?: string } = {}): {
+    window: { from: string; to: string; days: number }
+    by: 'individual' | 'team'
+    rows: Array<Record<string, unknown>>
+    unmapped: { calls: number; subjects: number }
+    capped: Array<{ subject: string; day: string; dropped: number }>
+  } {
+    const days = Math.min(Math.max(Number(options.days ?? 30) || 30, 1), 366)
+    const to = options.to ?? new Date().toISOString()
+    const from = new Date(new Date(to).getTime() - days * 86_400_000).toISOString()
+    const cap = Math.max(Number(options.selfReportDailyCap ?? 2000) || 2000, 1)
+    const by = options.by === 'team' ? 'team' : 'individual'
+    const limit = Math.min(Math.max(Number(options.limit ?? 20) || 20, 1), 200)
+    interface AggRow { subject: string; day: string; source: string; n: number; charge: number; cost: number; tokens: number; last: string }
+    const rows = this.ctx.txnStore.sql<AggRow>(
+      `SELECT subject, substr(occurred_at, 1, 10) AS day, source, COUNT(*) AS n,
+        COALESCE(SUM(CAST(json_extract(pricing_json, '$.charge_cents') AS INTEGER)), 0) AS charge,
+        COALESCE(SUM(CAST(json_extract(pricing_json, '$.cost_cents') AS INTEGER)), 0) AS cost,
+        COALESCE(SUM((SELECT COALESCE(SUM(CAST(json_extract(value, '$.value') AS REAL)), 0) FROM json_each(meters_json) WHERE lower(json_extract(value, '$.key')) LIKE '%token%')), 0) AS tokens,
+        MAX(occurred_at) AS last
+       FROM usage_events WHERE occurred_at >= ? AND occurred_at <= ? GROUP BY subject, day, source`,
+      [from, to],
+    )
+    // 主体 → 成员：平台台账单点（资源核心为可选依赖，缺席时机器主体一律进 unmapped；未注册类型 / 不存在的资源同样进 unmapped）
+    let core: { get(type: string, id: string): { ownerId?: string } | undefined } | undefined
+    try {
+      core = (this.ctx as unknown as { reflect?: { get(name: string, strict?: boolean): unknown } }).reflect?.get('resourceCore', false) as typeof core
+    } catch { core = undefined }
+    const ownerOfResource = (type: string, id: string): string | undefined => {
+      try { return core?.get(type, id)?.ownerId } catch { return undefined }
+    }
+    // 在册且在职（未标注状态按在职，与资产归属底座的在册口径一致）
+    const memberActive = (userId: string): boolean => {
+      const user = this.ctx.iam.users().get(userId)
+      return Boolean(user) && (user!.status === undefined || user!.status === 'active')
+    }
+    const memberOf = (subject: string): string | undefined => {
+      const [kind, id] = subject.split(':', 2).map((part) => part ?? '')
+      if (kind === 'user') return memberActive(id) ? id : undefined
+      if ((kind === 'agent' || kind === 'app') && id) {
+        const ownerId = ownerOfResource(kind, id)
+        return ownerId && memberActive(ownerId) ? ownerId : undefined
+      }
+      return undefined
+    }
+    const orgChain = (orgId: string | undefined): string[] => {
+      if (!orgId) return []
+      try { return this.ctx.iam.orgAncestorIds(orgId) } catch { return [] }
+    }
+    const members = new Map<string, { userId: string; name: string; orgId?: string; calls: number; selfReportCalls: number; tokens: number; cost: number; last: string }>()
+    const capped: Array<{ subject: string; day: string; dropped: number }> = []
+    const unmapped = { calls: 0, subjects: 0 }
+    const unmappedSubjects = new Set<string>()
+    for (const row of rows) {
+      let count = Number(row.n)
+      if (row.source === 'self-report' && count > cap) {
+        capped.push({ subject: row.subject, day: row.day, dropped: count - cap })
+        count = cap
+      }
+      const userId = memberOf(row.subject)
+      if (!userId || !memberActive(userId)) {
+        unmapped.calls += count
+        unmappedSubjects.add(row.subject)
+        continue
+      }
+      const user = this.ctx.iam.users().get(userId)!
+      const entry = members.get(userId) ?? { userId, name: user.displayName ?? user.username ?? userId, ...(user.orgId ? { orgId: user.orgId } : {}), calls: 0, selfReportCalls: 0, tokens: 0, cost: 0, last: '' }
+      entry.calls += count
+      if (row.source === 'self-report') entry.selfReportCalls += count
+      entry.tokens += Math.round(Number(row.tokens) || 0)
+      entry.cost += Number(row.cost) || 0
+      if (row.last > entry.last) entry.last = row.last
+      members.set(userId, entry)
+    }
+    unmapped.subjects = unmappedSubjects.size
+    const orgName = (orgId: string) => this.ctx.iam.orgs().get(orgId)?.name ?? orgId
+    // 团队 = 成员所在的一级部门（根组织的直接子部门）：祖先链自直接上级到根，取倒数第二级；链不足两级即本部门
+    const teamOf = (orgId: string | undefined): string | undefined => {
+      if (!orgId) return undefined
+      const chain = orgChain(orgId)
+      return chain.length >= 2 ? chain[chain.length - 2]! : orgId
+    }
+    const sorted = [...members.values()].sort((a, b) => b.calls - a.calls || b.tokens - a.tokens)
+    const page = by === 'individual'
+      ? sorted.slice(0, limit).map((entry, index) => ({
+        rank: index + 1, userId: entry.userId, name: entry.name, ...(entry.orgId ? { orgId: entry.orgId, orgName: orgName(entry.orgId) } : {}),
+        calls: entry.calls, selfReportCalls: entry.selfReportCalls, tokens: entry.tokens, costCents: entry.cost, lastAt: entry.last || null,
+      }))
+      : (() => {
+        const teams = new Map<string, { orgId: string; members: Set<string>; calls: number; selfReportCalls: number; tokens: number; cost: number }>()
+        for (const entry of sorted) {
+          const teamId = teamOf(entry.orgId)
+          if (!teamId) continue
+          const team = teams.get(teamId) ?? { orgId: teamId, members: new Set<string>(), calls: 0, selfReportCalls: 0, tokens: 0, cost: 0 }
+          team.members.add(entry.userId); team.calls += entry.calls; team.selfReportCalls += entry.selfReportCalls; team.tokens += entry.tokens; team.cost += entry.cost
+          teams.set(teamId, team)
+        }
+        return [...teams.values()].sort((a, b) => b.calls - a.calls || b.tokens - a.tokens).slice(0, limit)
+          .map((team, index) => ({ rank: index + 1, orgId: team.orgId, orgName: orgName(team.orgId), members: team.members.size, calls: team.calls, selfReportCalls: team.selfReportCalls, tokens: team.tokens, costCents: team.cost }))
+      })()
+    return { window: { from, to, days }, by, rows: page, unmapped, capped: capped.sort((a, b) => b.dropped - a.dropped).slice(0, 50) }
   }
 
   /**
@@ -1445,6 +1580,8 @@ interface UsageRow {
   invocation_id?: string
   /** C4（additive）：存量库迁移前该列不存在，读侧按 undefined 容忍。 */
   context_id?: string
+  /** C6（additive）：存量库迁移前该列不存在 / 存量行为 ''，读侧按缺省容忍。 */
+  source?: string
 }
 
 function usageRow(event: UsageEvent): Record<string, string | number> {
@@ -1463,9 +1600,11 @@ function usageRow(event: UsageEvent): Record<string, string | number> {
     trace_id: event.trace_id ?? '',
     invocation_id: event.invocationId ?? '',
     context_id: event.contextId ?? '',
+    source: event.source ?? '',
   }
 }
 
+/** 事件来源（C6）：存量行（迁移前缺省 ''）读作 platform 等价的历史口径——内部计量与自报当时不可区分，排行侧按「未标注」处理。 */
 function rowToEvent(row: UsageRow): UsageEvent {
   return {
     schema: USAGE_SCHEMA,
@@ -1475,8 +1614,10 @@ function rowToEvent(row: UsageRow): UsageEvent {
     ...(row.trace_id !== '' ? { trace_id: row.trace_id } : {}),
     // D3 读路径同步：存量行（迁移前列缺省 ''）不下发该键，新行原样带回（重放/消费方不丢关联）
     ...(row.invocation_id !== undefined && row.invocation_id !== '' ? { invocationId: row.invocation_id } : {}),
-    // C4 读路径同步：存量行（迁移前列缺省 ''）不下发该键，新行原样带回
+    // C4 读路径同步：存量行（迁移前缺省 ''）不下发该键，新行原样带回
     ...(row.context_id !== undefined && row.context_id !== '' ? { contextId: row.context_id } : {}),
+    // C6 读路径同步：存量行（缺省 ''）不下发该键
+    ...(row.source ? { source: row.source as UsageEventSource } : {}),
     occurred_at: row.occurred_at,
     tenant_id: row.tenant_id,
     org: row.org,

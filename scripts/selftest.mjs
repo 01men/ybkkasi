@@ -10511,6 +10511,181 @@ try {
     const denyAudit = (await api('GET', '/api/audit/logs?type=authz&q=' + encodeURIComponent(`agent.invoke(owner:${cG1.id})`) + '&limit=20', { token: admin })).data?.items ?? []
     check('C7：被拒的点名片留痕（audit.authz.denied，point 指向被调 Agent）', denyAudit.length >= 1, clip(denyAudit.slice(0, 1)))
     c7Stub.close()
+
+    // -- C4：资产自助入驻（公开通道 + 登录态通道 + 审批执行器 + 一次性领取） ------------------
+    const pubPost = (path, payload) => fetch(`${BASE}${path}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })
+      .then(async (response) => ({ status: response.status, ...(await response.json().catch(() => ({}))) }))
+    const applyPublic = (payload) => pubPost('/api/intake/apply', payload)
+    const pubStatus = (applyId, claimCode) => pubPost('/api/intake/status', { applyId, claimCode })
+    const pubClaim = (applyId, claimCode) => pubPost('/api/intake/claim', { applyId, claimCode })
+    const badUrl = await applyPublic({ kind: 'app', name: 'C4坏地址应用', appType: 'web', entryUrl: 'javascript:alert(1)' })
+    const badModel = await applyPublic({ kind: 'agent', name: 'C4坏模型助手', model: 'no-such-model' })
+    const badKind = await applyPublic({ kind: 'plugin', name: 'C4坏类型' })
+    const noEndpoint = await applyPublic({ kind: 'mcp', name: 'C4缺地址服务' })
+    const badTool = await applyPublic({ kind: 'mcp', name: 'C4坏工具名服务', endpoint: 'https://c4.example.com/mcp', tools: [{ name: 'Bad Name!' }] })
+    check('C4 公开通道：入参白名单——javascript: 地址 / 目录外模型 / 非法 kind / 缺 endpoint / 非法工具名一律 400，且不产生申请单',
+      [badUrl, badModel, badKind, noEndpoint, badTool].every((result) => result.status === 400) && /http/.test(badUrl.error?.message ?? ''),
+      clip([badUrl.error?.message, badModel.error?.message, badKind.error?.message, noEndpoint.error?.message, badTool.error?.message], 400))
+    const pubApply = await applyPublic({ kind: 'agent', name: 'C4外部审查助手', summary: '外部团队的合同审查 Agent', description: '读取合同文本，标注风险条款。', contact: 'partner@example.com', model: 'deepseek-chat', riskLevel: 'medium', autonomy: 'A1', entryUrl: 'https://c4.example.com/chat' })
+    const pubApplyId = pubApply.data?.applyId
+    const pubClaimCode = pubApply.data?.claimCode
+    const dupApply = await applyPublic({ kind: 'agent', name: 'C4外部审查助手', summary: '同名重复提交' })
+    check('C4 公开通道：匿名申请受理（返回 applyId + 一次性领取码）；同名在途申请 409 INTAKE_REJECTED',
+      pubApply.ok && /^itk_/.test(pubApply.data?.applyId ?? '') && /^ic_/.test(pubApply.data?.claimCode ?? '') && pubApply.data?.status === 'pending'
+      && dupApply.status === 409 && dupApply.error?.code === 'INTAKE_REJECTED', clip({ apply: pubApply.data, dup: dupApply.error }, 400))
+    const intakeApprovals = (await api('GET', '/api/approvals', { token: admin })).data.approvals.filter((item) => item.kind === 'asset.intake')
+    const pubApproval = intakeApprovals.find((item) => item.payload.applyId === pubApplyId)
+    check('C4 审批单：kind=asset.intake，负载只含摘要与申请单 id（长文本 / 提示词不进审批存储），申请人记为匿名',
+      Boolean(pubApproval) && pubApproval.payload.kind === 'agent' && pubApproval.payload.contact === 'partner@example.com' && pubApproval.payload.applyId === pubApplyId
+      && pubApproval.payload.systemPrompt === undefined && pubApproval.payload.content === undefined && pubApproval.payload.claimCode === undefined
+      && pubApproval.riskLevel === 'medium' && pubApproval.status === 'pending', clip(pubApproval?.payload))
+    const statusBad = await pubStatus(pubApplyId, 'ic_wrong_code')
+    const statusPending = await pubStatus(pubApplyId, pubClaimCode)
+    const claimEarly = await pubClaim(pubApplyId, pubClaimCode)
+    const claimAnon = await pubPost('/api/intake/claim', {})
+    const statusAnon = await pubPost('/api/intake/status', {})
+    check('C4 公开通道：status / claim 凭「申请编号 + 领取码」自校验——码不符或缺失一律 401（不区分是否存在），响应不含凭证；未通过审批领取 409',
+      statusBad.status === 401 && statusBad.error?.code === 'INTAKE_CLAIM_CODE_INVALID' && claimAnon.status === 401 && statusAnon.status === 401
+      && statusPending.ok && statusPending.data?.status === 'pending' && statusPending.data?.credential === undefined && statusPending.data?.resourceId === undefined
+      && claimEarly.status === 409 && claimEarly.error?.code === 'INTAKE_NOT_APPROVED', clip({ bad: statusBad.error, pending: statusPending.data, early: claimEarly.error }, 500))
+    const ownerByMember = await api('PUT', `/api/intake/applications/${pubApplyId}/owner`, { token: cChild.token, body: { ownerId: cDev.id } })
+    const ownerMissing = await api('PUT', `/api/intake/applications/${pubApplyId}/owner`, { token: admin, body: { ownerId: 'usr_missing' } })
+    const ownerConfirm = await api('PUT', `/api/intake/applications/${pubApplyId}/owner`, { token: admin, body: { ownerId: cDev.id } })
+    check('C4 负责人确认：仅持 approval.decide 者可确认；须为在册在职账号；公开单不采信自填联系方式',
+      ownerByMember.status === 403 && ownerMissing.status === 400 && ownerConfirm.ok && ownerConfirm.data?.ownerId === cDev.id && ownerConfirm.data?.ownerName === 'C类开发者乙',
+      clip({ byMember: ownerByMember.error, missing: ownerMissing.error, confirm: ownerConfirm.data ?? ownerConfirm.error }, 400))
+    const pubDecide = await api('POST', `/api/approvals/${pubApproval?.id}/decide`, { token: admin, body: { decision: 'approve', opinion: '同意入驻', confirmed: true } })
+    const statusApproved = await pubStatus(pubApplyId, pubClaimCode)
+    const pubResource = statusApproved.data?.resourceId ? await api('GET', `/api/agents/${statusApproved.data.resourceId}`, { token: admin }) : { ok: false }
+    check('C4 审批执行器：通过即登记草稿资源——负责人取审批人确认的账号，白名单属性（模型 / 风险等级 / 自治级别 / 入口地址 / 密级）落盘；初始凭证不在任何响应里出现',
+      pubDecide.ok && pubDecide.data?.status === 'executed' && statusApproved.ok && statusApproved.data?.status === 'approved' && Boolean(statusApproved.data?.resourceId)
+      && statusApproved.data?.credential === undefined && pubResource.ok && pubResource.data?.ownerId === cDev.id && pubResource.data?.status === 'draft'
+      && pubResource.data?.attrs?.model === 'deepseek-chat' && pubResource.data?.attrs?.riskLevel === 'medium' && pubResource.data?.attrs?.autonomy === 'A1'
+      && pubResource.data?.attrs?.dataClass === 'internal' && pubResource.data?.attrs?.entryUrl === 'https://c4.example.com/chat' && Boolean(pubResource.data?.credential?.clientId)
+      && !JSON.stringify([pubDecide.data, statusApproved.data, pubResource.data]).includes('clientSecret'),
+      clip({ decide: pubDecide.data?.execution, status: statusApproved.data, attrs: pubResource.data?.attrs }, 600))
+    const pubClaimed = await pubClaim(pubApplyId, pubClaimCode)
+    const claimedCc = pubClaimed.ok ? await api('POST', '/api/auth/client-credentials', { body: { clientId: pubClaimed.data.credential.clientId, clientSecret: pubClaimed.data.credential.clientSecret } }) : { ok: false }
+    const claimReplay = await pubClaim(pubApplyId, pubClaimCode)
+    const statusClaimed = await pubStatus(pubApplyId, pubClaimCode)
+    check('C4 一次性领取：审批通过后凭领取码轮换出一套可用的机器凭证（clientId 与登记一致）；重放 409 INTAKE_ALREADY_CLAIMED；状态转 claimed',
+      pubClaimed.ok && pubClaimed.data?.credential?.clientId === pubResource.data?.credential?.clientId && /^cs_/.test(pubClaimed.data?.credential?.clientSecret ?? '')
+      && claimedCc.ok && Boolean(claimedCc.data?.token) && claimReplay.status === 409 && claimReplay.error?.code === 'INTAKE_ALREADY_CLAIMED' && statusClaimed.data?.status === 'claimed',
+      clip({ claim: { clientId: pubClaimed.data?.credential?.clientId, hasSecret: Boolean(pubClaimed.data?.credential?.clientSecret) }, cc: claimedCc.error, replay: claimReplay.error, status: statusClaimed.data?.status }, 400))
+    const pubRejected = await applyPublic({ kind: 'app', name: 'C4被驳回应用', summary: '信息不足的应用', appType: 'web', entryUrl: 'https://c4.example.com/app' })
+    const pendingList = (await api('GET', '/api/intake/applications?status=pending', { token: admin })).data.items
+    const rejectedEntry = pendingList.find((item) => item.applyId === pubRejected.data?.applyId)
+    const rejectDecide = await api('POST', `/api/approvals/${rejectedEntry?.approvalId}/decide`, { token: admin, body: { decision: 'reject', opinion: '信息不足，请补充数据接触面说明' } })
+    const statusRejected = await pubStatus(pubRejected.data?.applyId, pubRejected.data?.claimCode)
+    check('C4 驳回同步：审批单驳回 → 申请单状态 rejected 并带驳回意见；审批人面清单可按状态筛选待审申请',
+      Boolean(rejectedEntry?.approvalId) && rejectDecide.ok && statusRejected.ok && statusRejected.data?.status === 'rejected' && statusRejected.data?.reason === '信息不足，请补充数据接触面说明'
+      && pendingList.every((item) => item.status === 'pending') && !JSON.stringify(pendingList).includes('claimCode'),
+      clip({ entry: rejectedEntry?.approvalId, decide: rejectDecide.error, status: statusRejected.data?.status, reason: statusRejected.data?.reason }, 400))
+    const flood = []
+    for (let index = 1; index <= 6; index++) flood.push(await applyPublic({ kind: 'skill', name: `C4限流技能${index}`, content: '# C4\n\n## 何时使用\n限流探针。' }))
+    check('C4 限流：同一来源在途申请达到上限后第 6 份被拒（409，提示在途上限），前 5 份正常受理',
+      flood.slice(0, 5).every((result) => result.ok) && flood[5].status === 409 && /在途/.test(flood[5].error?.message ?? ''), clip(flood.map((result) => result.status)))
+    const mineBad = await api('POST', '/api/intake/mine', { token: cChild.token, body: { kind: 'mcp', name: 'C4成员探针服务', endpoint: 'https://c4-mcp.example.com/mcp', tools: [{ name: 'probe_read', description: '只读探针' }, { name: 'Bad Name!' }] } })
+    const mineApply = await api('POST', '/api/intake/mine', { token: cChild.token, body: { kind: 'mcp', name: 'C4成员探针服务', summary: '登录态入驻的 MCP 探针', endpoint: 'https://c4-mcp.example.com/mcp', transport: 'http', tools: [{ name: 'probe_read', description: '只读探针' }, { name: 'probe_write', description: '写探针', riskLevel: 'write' }] } })
+    const mineNoPerm = await api('POST', '/api/intake/mine', { token: cMachineToken, body: { kind: 'skill', name: 'C4无权限机器提交', content: '# x' } })
+    const mineList0 = await api('GET', '/api/intake/mine', { token: cChild.token })
+    check('C4 登录态通道：持 asset.intake 的成员可提交（负责人自动为本人）；非法工具名 400；不持 asset.intake 的机器凭证 403；本人清单可见在途申请',
+      mineBad.status === 400 && mineApply.ok && Boolean(mineApply.data?.approvalId) && mineNoPerm.status === 403
+      && mineList0.ok && mineList0.data.items.some((item) => item.applyId === mineApply.data.applyId && item.status === 'pending' && item.ownerId === undefined),
+      clip({ bad: mineBad.error?.message, apply: mineApply.data ?? mineApply.error, noPerm: mineNoPerm.error?.code, list: mineList0.data?.items?.map((item) => [item.kind, item.status]) }, 400))
+    const mineDecide = await api('POST', `/api/approvals/${mineApply.data?.approvalId}/decide`, { token: admin, body: { decision: 'approve', opinion: '同意入驻（登录态）', confirmed: true } })
+    const mineList1 = await api('GET', '/api/intake/mine', { token: cChild.token })
+    const mineEntry = mineList1.data?.items.find((item) => item.applyId === mineApply.data?.applyId)
+    const mineService = mineEntry?.resourceId ? ((await api('GET', '/api/mcp/services', { token: admin })).data?.services ?? []).find((service) => service.id === mineEntry.resourceId) : undefined
+    const mineClaim = await api('POST', `/api/intake/mine/${mineApply.data?.applyId}/claim`, { token: cChild.token, body: {} })
+    const mineClaimOther = await api('POST', `/api/intake/mine/${mineApply.data?.applyId}/claim`, { token: cDev.token, body: {} })
+    const mineClaimAgain = await api('POST', `/api/intake/mine/${mineApply.data?.applyId}/claim`, { token: cChild.token, body: {} })
+    check('C4 登录态通道：未确认负责人即通过 → 负责人为申请人本人；MCP 登记为草稿、工具风险一律 unknown；本人一次性领取（无凭证类返回 null），他人 404、重放 409',
+      mineDecide.ok && mineDecide.data?.status === 'executed' && mineEntry?.status === 'approved' && mineEntry?.ownerId === cChild.id
+      && mineService && mineService.ownerId === cChild.id && mineService.mode === 'external' && (mineService.tools ?? []).every((tool) => tool.riskLevel === 'unknown') && (mineService.tools ?? []).length === 2
+      && mineClaim.ok && mineClaim.data?.credential === null && mineClaim.data?.resourceId === mineEntry?.resourceId
+      && mineClaimOther.status === 404 && mineClaimAgain.status === 409 && mineClaimAgain.error?.code === 'INTAKE_ALREADY_CLAIMED',
+      clip({ decide: mineDecide.data?.execution, entry: mineEntry, service: mineService ? { owner: mineService.ownerId, mode: mineService.mode, tools: mineService.tools?.map((tool) => [tool.name, tool.riskLevel]) } : null, claim: mineClaim.data ?? mineClaim.error, other: mineClaimOther.status, again: mineClaimAgain.error?.code }, 1400))
+    const skillApply = await api('POST', '/api/intake/mine', { token: cDev.token, body: { kind: 'skill', name: 'C4开发者入驻技能', summary: '入驻的 Skill 进入扫描与上架审批', content: cSkillText('C4开发者入驻技能', '自助入驻后进入扫描与上架审批', '这是一个足够长的说明段落，用来满足静态扫描的最小长度要求。'), category: '研发' } })
+    const skillDecide = await api('POST', `/api/approvals/${skillApply.data?.approvalId}/decide`, { token: admin, body: { decision: 'approve', opinion: '同意入驻', confirmed: true } })
+    const skillList = (await api('GET', '/api/intake/mine', { token: cDev.token })).data?.items ?? []
+    const skillEntry = skillList.find((item) => item.applyId === skillApply.data?.applyId)
+    const skillRecord = skillEntry?.resourceId ? await api('GET', `/api/skills/${skillEntry.resourceId}`, { token: admin }) : { ok: false }
+    check('C4 Skill 入驻：审批通过即以确认的负责人为作者提交进 Skill 流水线（入驻通过 ≠ 已上架）',
+      skillApply.ok && skillDecide.ok && skillEntry?.status === 'approved' && skillEntry?.ownerId === cDev.id
+      && skillRecord.ok && skillRecord.data?.authorId === cDev.id && ['scanning', 'pending_approval'].includes(skillRecord.data?.status) && skillRecord.data?.category === '研发',
+      clip({ apply: skillApply.error, decide: skillDecide.error, entry: skillEntry, skill: { author: skillRecord.data?.authorId, status: skillRecord.data?.status, category: skillRecord.data?.category } }, 400))
+    const intakeDoc = await rawReq('GET', '/docs/asset-intake-guide.md')
+    const routeMatrixNow = (await api('GET', '/api/platform/route-matrix', { token: admin })).data
+    const intakeAudit = ((await api('GET', '/api/audit/logs?type=auth&limit=100', { token: admin })).data?.items ?? []).filter((item) => item.action === 'asset.intake.claim')
+    check('C4 配套：公开指引随服务发布（/docs 白名单）；公开端点登记进路由矩阵（匿名 apply / 自校验 status 与 claim）；领取动作落审计',
+      intakeDoc.status === 200 && String(intakeDoc.headers['content-type']).startsWith('text/markdown')
+      && ['/api/intake/apply', '/api/intake/status', '/api/intake/claim'].every((path) => routeMatrixNow.public.includes(path))
+      && routeMatrixNow.publicEntries.filter((entry) => entry.selfValidated && entry.path.startsWith('/api/intake/')).length === 2
+      && routeMatrixNow.publicEntries.some((entry) => entry.path === '/api/intake/apply' && entry.selfValidated === false)
+      && intakeAudit.length >= 1, clip({ doc: intakeDoc.status, ct: intakeDoc.headers['content-type'], public: routeMatrixNow.public.filter((path) => path.includes('/intake/')), entries: routeMatrixNow.publicEntries.filter((entry) => entry.path.includes('/intake/')), audit: intakeAudit.length }, 600))
+
+    // -- C5：消费方视图 -----------------------------------------------------------------
+    const consumersOwner = await api('GET', `/api/assets/agent/${cG1.id}/consumers?days=7`, { token: cOwner.token })
+    const consumersMember = await api('GET', `/api/assets/agent/${cG1.id}/consumers`, { token: cChild.token })
+    const consumersMcp = await api('GET', `/api/assets/mcp/${cMcp.id}/consumers`, { token: cAdmin.token })
+    check('C5：消费方视图——负责人 / 管理员按主体归集窗口内用量，agent 类型反向给出消费清单；归属组织成员（非负责人）403；mcp 附授权主体与归属通道',
+      consumersOwner.ok && Array.isArray(consumersOwner.data.consumers) && consumersOwner.data.consumers.length >= 1
+      && consumersOwner.data.consumers.some((item) => /^agent:/.test(item.key) && item.calls >= 1 && item.name) && Array.isArray(consumersOwner.data.consumed)
+      && consumersMember.status === 403 && consumersMember.error?.code === 'ASSET_SCOPE_DENIED'
+      && consumersMcp.ok && Array.isArray(consumersMcp.data.authorizedSubjects) && consumersMcp.data.access?.owner?.id === cAdmin.id && Array.isArray(consumersMcp.data.access?.grants),
+      clip({ owner: consumersOwner.data ?? consumersOwner.error, member: consumersMember.error, mcp: consumersMcp.data?.access }, 600))
+
+    // -- C6：员工使用排行（来源字段 / 归因只认台账 / 自报上限） ----------------------------
+    // 自报须持 usage.write：人类侧用管理员账号申报本人主体，机器侧用 Agent 自身凭证申报 agent:<自身>
+    const selfReportHuman = await api('POST', '/api/usage/record', { token: admin, body: { org: cDeptA1.id, subject: `user:${adminLogin.data.user.id}`, principal: `org:${cDeptA1.id}`, resource: `skill:${cS3.id}`, meters: [{ key: 'calls', value: 1, unit: '次' }], idempotency_key: `c6-self-human-${Date.now()}`, source: 'platform' } })
+    const selfReportAgent = await api('POST', '/api/usage/record', { token: cTokenA, body: { org: cDeptA.id, subject: `agent:${cCallerA.agent.id}`, principal: `org:${cDeptA.id}`, resource: `skill:${cS3.id}`, meters: [{ key: 'calls', value: 2, unit: '次' }], idempotency_key: `c6-self-agent-${Date.now()}` } })
+    const leaderboard = await api('GET', '/api/usage/leaderboard?days=1', { token: admin })
+    const leaderboardTeam = await api('GET', '/api/usage/leaderboard?days=1&by=team', { token: admin })
+    const leaderboardNoPerm = await api('GET', '/api/usage/leaderboard', { token: cChild.token })
+    const devRow = (leaderboard.data?.rows ?? []).find((row) => row.userId === cDev.id)
+    const adminRow = (leaderboard.data?.rows ?? []).find((row) => row.userId === adminLogin.data.user.id)
+    check('C6：自报路由入账一律标 source=self-report（调用方自报的来源不采信）；排行按个人归集——机器主体按资源台账归到负责人，user 主体按本人计；不持 usage.read 者 403',
+      selfReportHuman.ok && selfReportHuman.data?.source === 'self-report' && selfReportAgent.ok && selfReportAgent.data?.source === 'self-report'
+      && leaderboard.ok && leaderboard.data?.by === 'individual' && Array.isArray(leaderboard.data.rows) && Array.isArray(leaderboard.data.capped) && typeof leaderboard.data.unmapped?.calls === 'number'
+      && devRow && devRow.selfReportCalls >= 1 && adminRow && adminRow.selfReportCalls >= 1 && leaderboardNoPerm.status === 403,
+      clip({ human: selfReportHuman.error ?? selfReportHuman.data?.source, agent: selfReportAgent.error ?? selfReportAgent.data?.source, dev: devRow, admin: adminRow, noPerm: leaderboardNoPerm.error?.code, unmapped: leaderboard.data?.unmapped }, 700))
+    check('C6：团队口径按成员所在一级部门归集（职群取 IAM 组织链）',
+      leaderboardTeam.ok && leaderboardTeam.data?.by === 'team' && (leaderboardTeam.data?.rows ?? []).some((row) => row.orgId === cDeptA.id && row.members >= 1 && row.calls >= 2 && row.orgName === 'C类回归研发部'),
+      clip(leaderboardTeam.data?.rows, 400))
+    {
+      // 进程内最小装配直测自报上限：同一主体同日自报超过上限的部分不计入并在 capped 列出；无负责人的机器主体进 unmapped
+      const lbCtx = new Context()
+      await lbCtx.plugin(platformCore, { dataDir: join(DATA_DIR, 'c6-leaderboard'), startHttp: false })
+      await lbCtx.plugin(resourceCore)
+      await lbCtx.plugin(iam)
+      await lbCtx.plugin(usage)
+      lbCtx.usage.upsertPrice({ pattern: 'skill:c6', meter_key: 'calls', list_cents_per_unit: 0, cost_cents_per_unit: 0, units_per_step: 1, tax_rate: 0, currency: 'CNY', rate_version: 'c6-v1' })
+      const lbOrg = lbCtx.iam.createOrg({ name: 'C6排行单测根' }, iam.SYSTEM_ACTOR)
+      const { user: lbUser } = lbCtx.iam.createUser({ username: 'c6_owner', displayName: 'C6排行负责人', orgId: lbOrg.id, password: 'C6@2026pass', roleIds: [] }, iam.SYSTEM_ACTOR)
+      lbCtx.iam.users().update(lbUser.id, { status: 'active' })
+      for (let index = 0; index < 5; index++) {
+        lbCtx.usage.record({ org: 'c6-org', subject: `user:${lbUser.id}`, principal: 'org:c6-org', resource: 'skill:c6', meters: [{ key: 'calls', value: 1, unit: '次' }], idempotency_key: `c6-self-${index}`, source: 'self-report' })
+      }
+      lbCtx.usage.record({ org: 'c6-org', subject: `user:${lbUser.id}`, principal: 'org:c6-org', resource: 'skill:c6', meters: [{ key: 'calls', value: 1, unit: '次' }], idempotency_key: 'c6-platform-1', source: 'platform' })
+      for (let index = 0; index < 3; index++) {
+        lbCtx.usage.record({ org: 'c6-org', subject: 'agent:ghost', principal: 'org:c6-org', resource: 'skill:c6', meters: [{ key: 'calls', value: 1, unit: '次' }], idempotency_key: `c6-ghost-${index}`, source: 'platform' })
+      }
+      const capped = lbCtx.usage.leaderboard({ days: 1, selfReportDailyCap: 3 })
+      const row = capped.rows.find((item) => item.userId === lbUser.id)
+      check('C6：自报按「主体 × 日」设上限——超出部分不计入并列入 capped；platform 来源不设上限；无负责人的机器主体进 unmapped（不归任何人）',
+        row && row.calls === 4 && row.selfReportCalls === 3 && capped.capped.length === 1 && capped.capped[0].dropped === 2 && capped.unmapped.calls === 3 && capped.unmapped.subjects === 1,
+        clip({ row, capped: capped.capped, unmapped: capped.unmapped }, 400))
+    }
+
+    // -- C8：接入指引同步 ----------------------------------------------------------------
+    const onboardingDoc = readFileSync(join(process.cwd(), 'docs', 'agent-onboarding.md'), 'utf8')
+    const { buildAgentOnboardingPrompt } = await import(new URL('../packages/plugin-agent/src/onboarding.ts', import.meta.url).href)
+    const promptText = buildAgentOnboardingPrompt({ id: 'agt_c8', slug: 'c8-agent', name: 'C8', attrs: {} }, { clientId: 'mc-c8', clientSecret: 'cs_c8' }, 'http://127.0.0.1')
+    const selfServiceTools = ['my_assets', 'skill_search', 'skill_get', 'skill_mine', 'skill_update', 'skill_package_replace', 'agent_metrics_report', 'agent_invoke']
+    check('C8：接入指引与接入提示词同步「自助盘点 → 取用 → 维护 → 提报」（文档附三 + 提示词第 6 步，工具名一致）',
+      /附三：自助闭环/.test(onboardingDoc) && /第 6 步 · 自助闭环/.test(promptText) && selfServiceTools.every((name) => promptText.includes(name) && onboardingDoc.includes(name)),
+      selfServiceTools.filter((name) => !promptText.includes(name) || !onboardingDoc.includes(name)).join(','))
   }
 
   section('凭证零进平台（红线一 · T-24 全目录扫描）')

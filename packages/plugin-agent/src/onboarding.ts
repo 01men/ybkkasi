@@ -101,6 +101,20 @@ Agent 标准默认路径是 POST ${origin}/mcp/services/<服务slug>（/api/mcp/
    别名形态 POST ${origin}/mcp/s/<服务ID> 等价；无 audience 的平台令牌也可直连（可调用面同样
    以权限组为准），但长期令牌不得写进客户端配置出域。
 
+【第 6 步 · 自助闭环：盘点 → 取用 → 维护 → 提报】（全部经 POST ${origin}/mcp 的 tools/call，凭第 1 步令牌；
+JSON-RPC 形如 {"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"<工具名>","arguments":{...}}}；
+权限不足返回 FORBIDDEN / 关系不符返回拒绝——这是归属裁决，不要换身份硬闯，找资产负责人授权）
+1. 盘点：my_assets 按来源（owner / org / grant / public / admin）看自己能用哪些资产；
+   asset_detail {"assetType":"agent","assetId":"<id>"} 查某资产对自己的可用性与归因（relation / decisionId）。
+2. 取用：skill_search {"q":"<关键字>"} 只返回本人可见的 Skill（组织受限项按归属组织收敛，未授权按不存在处理）；
+   skill_get {"skillId":"<id>"} 取 SKILL.md 全文——取用自动计量，归因 agent:<自身 id>，不要冒充个人。
+3. 维护：skill_mine 盘点本人提交的 Skill 与卡点（在途 / 已驳回及原因）；
+   skill_update {"skillId":"<id>","summary":"…","tags":[…]} 改市场信息（标识与版本不变、不重审，仅作者本人）；
+   skill_package_replace {"skillId":"<id>","packageBase64":"<新包>","content":"<新 SKILL.md 全文>"} 重传已发布版本的包——
+   替换前强制重新静态扫描，阻断级直接拒绝、原包不动，警告级把风险等级升为高。
+4. 提报：agent_metrics_report {"agentId":"<自身 id>","dau":<n>,"sessions":<n>} 与第 2 步同口径（仅负责人 / 本人凭证 / 管理员可提报）；
+   点名调用其他员工用 agent_invoke {"agentId":"<目标 id>","message":"…"}（须与目标有归属关系：负责人 / 绑定用户 / 归属组织成员 / 被授权）。
+
 【注意】
 ${secretNote}
 2. 幂等：重名注册返回 400「已存在」时，按名称查列表复用既有资源，不得换名重复注册。

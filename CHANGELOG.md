@@ -180,7 +180,7 @@
 
 **升级注意**
 
-- 对外数字：权限点 94 → 96、REST 路由 499 → 509、MCP 工具 99 → 111。
+- 对外数字：权限点 94 → 97、REST 路由 499 → 519、MCP 工具 99 → 111（含下文 C4 / C5 / C6 的增量）。
 - 存量 MCP 服务没有 `ownerId`：对成员不可见（`mcp_service_list`）且不走归属通道，直到管理员经
   `PUT /api/assets/mcp/:id/owner`（或工具 `asset_update` 的 `ownerId`）指定负责人。此前能看到全部服务
   清单的非管理员调用者，升级后在清单里只能看到权限组授权或归属可达的服务。
@@ -192,6 +192,59 @@
   指定负责人前不走归属通道（见上）。
 - 工程：修正 `plugin-mcp/src/governance.test.mjs` 的 `env:` 凭证白名单夹具（安全审查 P1-04 之后未同步，
   该用例在任何环境都失败；CI 未覆盖此文件），并补「白名单外 `env:` 引用不注入」断言。
+
+### 资产自助入驻 + 消费方视图 + 员工使用排行 + 接入指引（优化清单 C4 / C5 / C6 / C8，2026-12-01）
+
+每项配 selftest 回归断言（本轮新增 18 条，全量 1973 条）。
+
+**资产自助入驻（C4）**
+
+- 此前资产进场只有「管理员手工登记」或「持权限点的账号走 REST」两条路，团队外的人只能找人代登记，负责人、
+  归属、接入凭证都在别人手里。现在提供「先申请 → 审批 → 审批通过即登记草稿 → 凭证一次性领取」的自助通道：
+  - **公开通道**（免登录）：`POST /api/intake/apply` 返回申请编号与一次性领取码（只显示一次、平台只存哈希）；
+    `POST /api/intake/status` 凭编号 + 领取码查进度；`POST /api/intake/claim` 在审批通过后一次性领取机器凭证
+    （agent / app：审批执行期丢弃初始 secret，领取时轮换出一次性明文；重放 409、过期 410）。
+  - **登录态通道**：`POST /api/intake/mine`（负责人自动为本人）、`GET /api/intake/mine`、
+    `POST /api/intake/mine/:id/claim`；新权限点 `asset.intake`（member / developer 默认持有，存量库幂等补点）。
+  - 两条通道共用审批单 `kind=asset.intake`：审批人在裁决前确认负责人（`PUT /api/intake/applications/:id/owner`，
+    公开单的自填联系方式只是文本，不采信为账号；未确认即通过则由审批人代管）；通过即由执行器登记
+    agent / app（同建凭证）/ MCP 服务（草稿，工具风险一律 unknown）/ Skill（进入扫描与上架审批）；驳回经
+    `approval.decided` 事件回写申请单状态与意见；登记失败转 failed 并释放同名占位。
+- 护栏：公开入参严格白名单（控制字符清理 + 长度上限，SKILL.md 保留多行；URL 只收 http(s)；模型须在目录内；
+  MCP 工具名只允许字母数字与 `_ . -`，≤50 个）；全局待审上限、同一来源在途与每小时提交上限（环境变量可调）；
+  同名资产 / 同名在途申请 409；申请 14 天未审批过期、凭证 72 小时内领取。来源地址缺省取 socket 地址，仅当其
+  命中 `TRUSTED_PROXY_CIDRS`（缺省空）时才从 `X-Forwarded-For` 取最右侧非可信一跳。
+- 控制台新增「自助入驻」页（`#/intake`）：我的申请 / 提交申请 / 待审申请（审批人确认负责人）/ 公开通道说明；
+  审批中心为入驻单给出结构化摘要。新增公开文档 `docs/asset-intake-guide.md`（随 `/docs` 发布）。
+
+**消费方视图（C5）**
+
+- `GET /api/assets/:type/:id/consumers?days=`：负责人 / 管理员视角按主体归集窗口内用量（调用数 / tokens /
+  成本 / 最近调用）；agent 类型反向给出它消费了什么；skill 附已安装的 Agent；mcp 附权限组授权主体与归属通道。
+  非负责人（含归属组织成员）403——消费方身份属负责人可见面。
+
+**员工使用排行（C6）**
+
+- `GET /api/usage/leaderboard?days=&by=individual|team`（`usage.read`）：个人口径与团队口径（成员所在一级部门，
+  职群取 IAM 组织链）。归因只认平台台账——`user:<id>` 主体按本人计，`agent:` / `app:` 主体按资源登记的负责人
+  归到成员，不读事件里自报的归属键；无负责人的机器主体进「未归集」。
+- usage 事件新增 additive 字段 `source`（`platform` / `self-report` / `sync`）：经 `POST /api/usage/record` 入账的
+  一律标 `self-report`（调用方自报的来源不采信），内部计量缺省 `platform`；存量库启动时幂等补列，存量行读作未标注。
+  排行对自报事件按「主体 × 日」设上限（缺省 2000），超出部分不计入并在 `capped` 列出。
+
+**接入指引（C8）**
+
+- `docs/agent-onboarding.md` 新增「附三：自助闭环——盘点 → 取用 → 维护 → 提报」，Agent 接入提示词同步新增第 6 步
+  （`my_assets` / `asset_detail` / `skill_search` / `skill_get` / `skill_mine` / `skill_update` / `skill_package_replace` /
+  `agent_metrics_report` / `agent_invoke` 全部经 `/mcp tools/call`）。
+
+**升级注意**
+
+- 对外数字：权限点 96 → 97、REST 路由 509 → 519（公开路径白名单新增 `/api/intake/apply|status|claim`）。
+- 公开通道是匿名写入口：演示模式（`DEMO_MODE=1`）下写方法一律 405，不受影响；生产部署请按需收紧
+  `INTAKE_PENDING_MAX` / `INTAKE_PER_SOURCE_PENDING_MAX` / `INTAKE_PER_SOURCE_PER_HOUR`，并在反向代理之后把代理地址
+  登记进 `TRUSTED_PROXY_CIDRS`，否则所有匿名申请按代理地址计同一个来源。
+- 公开入驻单没有组织归属，审批中心里只有平台管理员（`*`）可见；组织范围的审批人只能处理登录态通道的单。
 
 本文件记录对外可感知的版本节点。过程性批次明细（QA 报告、交接单、批次计划）见
 `docs/internal/`（不构成对外契约）；早期完整发布说明见 `docs/internal/release-notes-*.md`。

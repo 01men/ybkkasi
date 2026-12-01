@@ -94,6 +94,70 @@ export function registerAssetScopeRoutes(ctx: Context, deps: ConsoleRouteDeps): 
     return verdict
   })
 
+  // -- 消费方视图（C5，2026-12-01） ---------------------------------------------
+  // 负责人 / 管理员视角：谁在用这项资产（按主体归集窗口内的用量）。agent 类型反向给出它消费了什么；
+  // skill 附已安装的 Agent；mcp 附授权主体（权限组 + 归属通道）。消费方身份属负责人可见面，非负责人 403。
+  guarded('GET', '/api/assets/:type/:id/consumers', 'asset.self', (exchange) => {
+    const scope = scopeOf(ctx)
+    if (!scope) return unavailable(exchange)
+    const type = requireType(scope, String(exchange.params['type'] ?? ''))
+    const id = exchange.params['id']!
+    if (!scope.isManager(type, id, caller(exchange))) {
+      exchange.fail(403, 'ASSET_SCOPE_DENIED', t('仅资产负责人或管理员可查看消费方'))
+      return
+    }
+    const asset = scope.describe(type, id)!
+    const days = Math.min(Math.max(Number(exchange.query.get('days') ?? 30) || 30, 1), 366)
+    const from = new Date(Date.now() - days * 86_400_000).toISOString()
+    const nameOf = (key: string): string => {
+      const [kind, keyId] = key.split(':', 2).map((part) => part ?? '')
+      if (kind === 'user') return ctx.iam.users().get(keyId)?.displayName ?? key
+      if (kind === 'agent' || kind === 'app') return ctx.resourceCore.get(kind, keyId)?.name ?? key
+      if (kind === 'skill') return ctx.skillHub.skills().get(keyId)?.name ?? key
+      if (kind === 'mcp') return ctx.mcpRegistry.services().findOne((service) => service.slug === keyId || service.id === keyId)?.name ?? key
+      return key
+    }
+    const aggregate = (items: Array<{ subject: string; resource: string; occurred_at: string; meters: Array<{ key: string; value: number }>; pricing: { cost_cents: number } }>, keyOf: (item: typeof items[number]) => string) => {
+      const buckets = new Map<string, { key: string; calls: number; tokens: number; costCents: number; lastAt: string }>()
+      for (const item of items) {
+        const key = keyOf(item)
+        const bucket = buckets.get(key) ?? { key, calls: 0, tokens: 0, costCents: 0, lastAt: '' }
+        bucket.calls += 1
+        bucket.tokens += item.meters.filter((meter) => /token/i.test(meter.key)).reduce((sum, meter) => sum + (Number(meter.value) || 0), 0)
+        bucket.costCents += Number(item.pricing.cost_cents) || 0
+        if (item.occurred_at > bucket.lastAt) bucket.lastAt = item.occurred_at
+        buckets.set(key, bucket)
+      }
+      return [...buckets.values()].sort((a, b) => b.calls - a.calls).slice(0, 100)
+        .map((bucket) => ({ ...bucket, kind: bucket.key.split(':')[0] ?? '', name: nameOf(bucket.key) }))
+    }
+    // usage 资源键：mcp 以 slug 记账（mcp:<slug>），其余为 <type>:<id>
+    const resourceKey = type === 'mcp' ? `mcp:${ctx.mcpRegistry.services().get(id)?.slug ?? id}` : `${type}:${id}`
+    const consumers = aggregate(ctx.usage.query({ resource: resourceKey, from, limit: 1000 }).items, (item) => item.subject)
+    const result: Record<string, unknown> = { type, id, name: asset.name, days, from, consumers, total: consumers.reduce((sum, item) => sum + item.calls, 0) }
+    if (type === 'agent') {
+      result.consumed = aggregate(ctx.usage.query({ subject: `agent:${id}`, from, limit: 1000 }).items, (item) => item.resource)
+    }
+    if (type === 'skill') {
+      result.installedAgents = ctx.resourceCore.impact('skill', id)
+        .filter((item) => item.type === 'agent')
+        .map((item) => ({ id: item.id, name: item.name, status: item.status }))
+    }
+    if (type === 'mcp') {
+      const groups = ctx.mcpRegistry.permGroups().all().filter((group) => Boolean(group.policies[id]))
+      result.authorizedSubjects = groups.flatMap((group) => group.subjects.map((subject) => ({
+        type: subject.type, id: subject.id, name: subject.name, via: 'perm-group', groupName: group.name,
+        readOnly: Boolean(group.policies[id]?.constraints.readOnly),
+      })))
+      result.access = {
+        owner: asset.ownerId ? { id: asset.ownerId, name: nameOf(`user:${asset.ownerId}`) } : null,
+        org: asset.orgId ? { id: asset.orgId, name: ctx.iam.orgs().get(asset.orgId)?.name ?? asset.orgId } : null,
+        grants: scope.grantsFor('mcp', id).map((grant) => ({ subjectType: grant.subjectType, subjectId: grant.subjectId, subjectName: grant.subjectName ?? grant.subjectId })),
+      }
+    }
+    return result
+  })
+
   // -- 单独授权 -------------------------------------------------------------
   guarded('GET', '/api/assets/:type/:id/grants', 'asset.self', (exchange) => {
     const scope = scopeOf(ctx)

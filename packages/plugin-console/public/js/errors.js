@@ -276,6 +276,37 @@ const COPY = {
     message: '你对该路径没有相应的数据权限（读写 / 删除）。可向上传者或部门负责人申请授权，或在数据权限页申请例外。',
     action: { label: '查看数据权限', href: '#/nas-authz' },
   },
+  // 资产自助入驻（优化清单 C4，2026-12-01）新增原因码
+  INTAKE_CLAIM_CODE_INVALID: {
+    tone: 'danger',
+    title: '申请编号或领取码不正确',
+    message: '公开通道的进度查询与凭证领取凭「申请编号 + 一次性领取码」鉴权，二者缺一或不符都不放行。领取码只在提交申请时显示一次，丢失只能重新申请。',
+    action: { label: '查看接入指引', href: '/docs/asset-intake-guide.md' },
+  },
+  INTAKE_REJECTED: {
+    tone: 'warn',
+    title: '申请未受理',
+    message: '同名资产或在途申请已存在，或触发了待审数量 / 提交频率上限。请等待在途申请审结，或稍后再试。',
+    action: { label: '我的入驻申请', href: '#/intake' },
+  },
+  INTAKE_NOT_APPROVED: {
+    tone: 'warn',
+    title: '申请尚未通过审批',
+    message: '入驻申请还在审批中（或已被驳回），凭证要等审批通过后才能领取。',
+    action: { label: '我的入驻申请', href: '#/intake' },
+  },
+  INTAKE_ALREADY_CLAIMED: {
+    tone: 'warn',
+    title: '凭证已被领取',
+    message: '该申请的接入凭证只能领取一次，且已经被领走。如需重置，请由资产负责人在控制台轮换机器凭证。',
+    action: { label: '我的入驻申请', href: '#/intake' },
+  },
+  INTAKE_CLAIM_EXPIRED: {
+    tone: 'danger',
+    title: '领取已过期',
+    message: '审批通过后的凭证领取有效期为 72 小时，现已结束。请联系资产负责人在控制台轮换机器凭证。',
+    action: { label: '我的入驻申请', href: '#/intake' },
+  },
   ENTRY_TICKET_INVALID: {
     tone: 'danger',
     title: '入场票据无效或已过期',
