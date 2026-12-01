@@ -907,8 +907,14 @@ export class PanelService extends Service {
     const resolved: SkillViewer = typeof viewer === 'string'
       ? { actorId: '', orgScope: [viewer, ...(viewer ? (iam?.orgAncestorIds?.(viewer) ?? []) : [])], privileged: false }
       : (viewer ?? { actorId: '', orgScope: [], privileged: false })
+    // 宿主 skillHub 是可选依赖（面板用软读接线）：完整宿主走单点裁决；迷你装配 / 旧接口未提供
+    // visibleTo 时按同一口径在本地判定，不因接口缺席而崩溃或放行。
+    const decide = typeof hub.visibleTo === 'function'
+      ? (skill) => hub.visibleTo(skill, resolved)
+      : (skill) => skill.visibility === 'all'
+        || (skill.visibility === 'orgs' && skill.targetOrgs.some((orgId) => resolved.orgScope.includes(orgId)))
     return hub.skills().all()
-      .filter((skill) => skill.status === 'published' && hub.visibleTo(skill, resolved))
+      .filter((skill) => skill.status === 'published' && decide(skill))
       .sort((a, b) => b.stats.downloads - a.stats.downloads)
       .map((skill) => ({
         id: skill.id, name: skill.name, slug: skill.slug,
@@ -917,13 +923,27 @@ export class PanelService extends Service {
   }
 
   /**
-   * 面板调用者（按 userId）→ Skill 可见性投影：主归属 + 兼任 + 祖先链；无用户则无组织（fail-closed）。
+   * 面板调用者（按 userId）→ Skill 可见性投影：主归属 + 兼任 + 祖先链；无用户则无组织（fail-closed）——
+   * 机器主体的计量归属兜底（根组织）不得成为可见性依据（#17）。
    * 面板是「对我的部门开放什么」的消费面：只按组织范围过滤，不带作者身份——作者 / 管理员
    * 把自己的技能限定到别的组织后，在面板直调面同样不可见（J1 契约，selftest 锁定）。
    */
   skillViewerOf(userId?: string): SkillViewer {
-    const viewer = this.soft('skillHub')?.viewerOf({ kind: 'human', principalId: userId ?? '', userId, permissions: [] })
-    return viewer ? { ...viewer, actorId: '' } : { actorId: '', orgScope: [], privileged: false }
+    const hub = this.soft('skillHub')
+    if (typeof hub?.viewerOf === 'function') {
+      const viewer = hub.viewerOf({ kind: 'human', principalId: userId ?? '', userId, permissions: [] })
+      return viewer ? { ...viewer, actorId: '' } : { actorId: '', orgScope: [], privileged: false }
+    }
+    // 宿主 skillHub 未提供单点裁决（迷你装配 / 旧接口）：按同一口径在本地解析组织范围
+    const iam = this.soft('iam')
+    const user = userId ? iam?.users().get(userId) : undefined
+    const orgScope = new Set<string>()
+    for (const orgId of [user?.orgId, user?.primaryOrgId]) {
+      if (!orgId) continue
+      orgScope.add(orgId)
+      for (const ancestor of iam?.orgAncestorIds?.(orgId) ?? []) orgScope.add(ancestor)
+    }
+    return { actorId: '', orgScope: [...orgScope], privileged: false }
   }
 
   /**
