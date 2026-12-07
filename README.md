@@ -141,8 +141,15 @@ AI 原生组织需要在五个方面重塑生产关系，平台在每一项下�
 | `POST /mcp` | 平台运维工具的 MCP 接口；工具列表按调用方权限过滤 |
 | `GET /api/openapi.json` | 当前实例的 REST 接口描述，需要授权 |
 | [命令行工具](cli/dshctl.mjs) | 平台运维 CLI，支持 `--output json` |
+| [资产自助入驻](docs/asset-intake-guide.md) | 无需账号：提交申请 → 审批 → 领机器凭证，Agent / AI 应用 / MCP 服务 / Skill 四类资产均可 |
 
 以上路径以独立实例为例；dsh 挂载形态使用 `/rq` 前缀。访问受保护接口时请使用获得授权的凭据。CLI 的 `--dry-run` 仅对明确支持预演的操作有效；其他写入会被拒绝。
+
+> **没有账号也能试一次真实的登记。** 自助入驻通道 `POST /api/intake/apply` 免登录，
+> 三个端点（apply / status / claim）都只认「申请编号 + 一次性领取码」，领取码平台只存哈希。
+> 审批通过后资产以草稿形态进台账，拿到的是它自己的机器凭证——不需要找人代登记。
+> 接口与流程见[资产自助入驻指引](docs/asset-intake-guide.md)，线上实例可直接打开
+> `https://demo.ybkkasi.com/docs/asset-intake-guide.md`。
 
 接口与工具数量随版本和调用方权限变化，不在本文档中固定——以目标实例的 `/api/openapi.json` 与 `/mcp` 返回为准。
 
