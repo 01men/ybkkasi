@@ -1,7 +1,7 @@
 # 架构总览（稳定入口）
 
 > 本文是平台架构的**稳定入口**：分层、插件树、服务目录、事件契约、存储架构、鉴权模型。
-> 历史演进与设计讨论记录在 `docs/internal/`（不构成对外契约）；对外能力契约见 `docs/contract-*.md`。
+> 历史演进与设计讨论记录在 `docs/INTERNAL-ARCHIVE.md`（不构成对外契约）；对外能力契约见 `docs/contract-*.md`。
 
 ## 一句话
 
@@ -112,4 +112,4 @@ data/
 
 - 对外：本文件 · `README.md` · `docs/deploy-enterprise.md` · `docs/contract-*.md`（7 份能力契约）
   · `docs/*-onboarding.md` / `docs/*-integration.md`（接入指引）· `docs/i18n/`
-- 内部过程物料（QA 报告/交接单/重构基线/发布说明/开发计划）：`docs/internal/`（不构成对外契约）
+- 内部过程物料（QA 报告/交接单/重构基线/发布说明/开发计划）：`docs/INTERNAL-ARCHIVE.md`（不构成对外契约）

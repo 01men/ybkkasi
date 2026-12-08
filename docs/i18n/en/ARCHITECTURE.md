@@ -4,7 +4,7 @@
 # Architecture Overview (Stable Entry Point)
 
 > This document is the **stable entry point** for the platform architecture: layering, plugin tree, service catalog, event contracts, storage architecture, and the auth model.
-> Historical evolution and design discussions live in `docs/internal/` (not part of the external contract); external capability contracts live in `docs/contract-*.md`.
+> Historical evolution and design discussions live in `docs/INTERNAL-ARCHIVE.md` (not part of the external contract); external capability contracts live in `docs/contract-*.md`.
 
 ## In One Sentence
 
@@ -114,4 +114,4 @@ data/
 
 - External: this file · `README.md` · `docs/deploy-enterprise.md` · `docs/contract-*.md` (7 capability contracts)
   · `docs/*-onboarding.md` / `docs/*-integration.md` (onboarding guides) · `docs/i18n/`
-- Internal process material (QA reports / handoffs / refactoring baselines / release notes / dev plans): `docs/internal/` (not part of the external contract)
+- Internal process material (QA reports / handoffs / refactoring baselines / release notes / dev plans): `docs/INTERNAL-ARCHIVE.md` (not part of the external contract)

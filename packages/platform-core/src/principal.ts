@@ -15,7 +15,7 @@ import type { CallerInfo } from './rest-gate.ts'
 import type { WorkCallerRef } from './workforce-port.ts'
 
 // ---------------------------------------------------------------------------
-// 契约类型（docs/internal/mcp-governance-20261022-contracts.md §2）
+// 契约类型（私有归档 mcp-governance-20261022-contracts.md §2）
 // ---------------------------------------------------------------------------
 
 /** act 链节点（authn ActEntry + principal 反查后的统一投影；id=authn principalId 原值）。 */

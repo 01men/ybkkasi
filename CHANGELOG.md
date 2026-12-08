@@ -247,7 +247,7 @@
 - 公开入驻单没有组织归属，审批中心里只有平台管理员（`*`）可见；组织范围的审批人只能处理登录态通道的单。
 
 本文件记录对外可感知的版本节点。过程性批次明细（QA 报告、交接单、批次计划）见
-`docs/internal/`（不构成对外契约）；早期完整发布说明见 `docs/internal/release-notes-*.md`。
+`docs/INTERNAL-ARCHIVE.md`（不构成对外契约）；早期完整发布说明见 早期的 `release-notes-*.md`（已迁入私有归档）。
 
 ## [1.6.0] · 2026-11-03 · 面板架构统一收编 + 审批在途单收口 + 演示免密入场
 
@@ -297,7 +297,7 @@ demo.ybkkasi.com 挂上 01门（DeptAI-UI-DSH，dsh demo profile :7778，远端�
   路由数 496 / 断言数 1795（防漂移闸同步）。
 - 浏览器实测（公网）：控制台入口 → 中转页自动签票兑换 → 完整工作台（演示身份「沈亦澜」，
   看板/任务/频道/SSE 全通），客户全程零输入。部署与验收记录：
-  `docs/internal/gate01-demo-deploy-20261101.md`。
+  私有归档中的 gate01-demo-deploy-20261101.md。
 
 ### 工具面留痕关联成员 + 同人审批放开 + 升级检测修复 + Officers 每日提报（2026-11-02）
 
@@ -761,7 +761,7 @@ secret 字段；connector 凭证保险库 write-only 且平台无回读），明
   审查 → 交回 → 脉络回读 → A2A 追踪），幂等可重跑；配套 `scripts/refresh-governance-mcp-tokens.mjs`
   将治理双身份 MCP 令牌刷新纳入自动化。
 - 实测：三官心跳 30 分钟全部 healthy；血缘 / 唤醒 / run / A2A 任务追踪公网可读；ybkk 子域复核 200
-  （方案 V2.2 已落地）；闭环审查与修订记录见 `docs/internal/ybkk-subdomain-closed-loop-review-20261028.md`。
+  （方案 V2.2 已落地）；闭环审查与修订记录见 私有归档中的 ybkk-subdomain-closed-loop-review-20261028.md。
 
 ### 各资产板块标签分类统一（2026-10-28）
 
@@ -1256,7 +1256,7 @@ secret 字段；connector 凭证保险库 write-only 且平台无回读），明
 - selftest 版本期望动态化（读根 package.json，bump 不再联动测试；修复 1.2.0 批次
   1448/1450 的 2 项红）。
 - 品牌卫生清零：llms.txt 与 docs/i18n 共 88 处 RongQi → YuanBingKe；部署文档 4 处旧品牌
-  「衡 ·」→ 元冰可；根目录品牌指南迁移 `docs/internal/`。
+  「衡 ·」→ 元冰可；根目录品牌指南迁移 `docs/INTERNAL-ARCHIVE.md`。
 - CONTRIBUTING 标注已验证 Node 版本（v24.21.0 实测）；中英部署文档补齐双形态
   experimental 声明。
 - 门禁：selftest **1467/1467 全绿**（1450 基线 + W2 六条 + 存储收尾十一条）；
@@ -1280,7 +1280,7 @@ secret 字段；connector 凭证保险库 write-only 且平台无回读），明
 - README 整体重写（684 → 200 行）：价值前置第一屏（给已经跑 dsh 的团队的企业管控台）、
   「与市面方案的关系」竞品边界表、「诚实边界」节前置并更新存储双形态口径。
 - 文档收敛：docs/ 根只留对外文档（README / 架构 / 部署与接入指南 / 契约 7 份 / i18n）；
-  QA 报告、交接单、重构基线、发布说明等 67 个过程物料外移 `docs/internal/`。
+  QA 报告、交接单、重构基线、发布说明等 67 个过程物料外移 `docs/INTERNAL-ARCHIVE.md`。
 - 新增 `docs/ARCHITECTURE.md`（架构稳定入口）、`CONTRIBUTING.md`、本 `CHANGELOG.md`、
   `docs/adr-0001-storage-migration.md`（含落地记录）。
 

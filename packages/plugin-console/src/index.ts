@@ -119,7 +119,7 @@ const AUD_TOKEN_INTROSPECTION_PATHS: ReadonlySet<string> = new Set([
 
 /** /docs 公开白名单（默认拒绝，导出供 selftest 比对——清单变动即红）：
  *  仅收录面向外部读者的接入指引（「本文档随服务发布，可直接访问」系列）。
- *  目录内其余文档（部署 runbook、契约、以及 docs/internal/ 下的内部过程物料
+ *  目录内其余文档（部署 runbook、契约、以及已迁出的内部过程物料
  *  qa-report/handoff/dev-plan/release-notes/重构基线等）
  *  一律 404，改走仓库私有分发；扩编须经评审改此清单，宁紧勿松。 */
 export const PUBLIC_DOCS = new Set([

@@ -8,7 +8,7 @@
 > 底座侧回植的治理语义（#13 契约版本 / #17 组织兜底 / A-01 场景守卫 / D09 技能证据 /
 > ddws pull 反查修正 / 种子门控）见该 CHANGELOG 条目逐项列表。
 
-> 依据：`docs/internal/review-dsh-agent-panel-v2.md`（六大领域差距分析 + 四阶段计划）
+> 依据：私有归档中的 review-dsh-agent-panel-v2.md（六大领域差距分析 + 四阶段计划）
 > 物料：`dsh-agent-panel-design/`（DESIGN.md + index.html 878 行可交互原型）
 > 分支：`custom/dsh-rq`；门禁：`npm run selftest`（871/871）+ `npm run lint:manifests`（85 清单 + 5 卡片包 + 2 图谱包）全绿。
 

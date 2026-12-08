@@ -58,5 +58,5 @@ docs(architecture): 文档批次说明
 ## 文档
 
 - 对外文档放 `docs/` 根（README / 架构 / 部署与接入指南 / 契约）；改动对外行为时同步更新。
-- 过程物料（QA 报告、交接单、批次计划）放 `docs/internal/`，不进对外文档。
+- 过程物料（QA 报告、交接单、批次计划）放 `docs/INTERNAL-ARCHIVE.md`，不进对外文档。
 - 架构相关决策写 ADR（`docs/adr-*.md`），状态与落地记录保持同步。
