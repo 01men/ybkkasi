@@ -14,6 +14,8 @@
   <a href="https://nodejs.org/"><img src="https://img.shields.io/badge/Node.js-%E2%89%A522.6-339933" alt="Node.js 22.6 or later"></a>
 </p>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-01men-ybkkasi-4d09777f/badge.svg)](https://www.tensorblock.co/mcp/servers/github-01men-ybkkasi-4d09777f)
+
 <p align="center">
   <a href="../../../README.md">简体中文</a> · <strong>English</strong> · <a href="README.agent.md">Agent</a> · <a href="../../../README.agent.md">Agent (中文)</a>
 </p>

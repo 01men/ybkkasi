@@ -9,6 +9,8 @@
 > 本稿は次回校正まで旧構成のまま残ります。**最新情報は中文原文・[English](../en/README.md)・[Agent](../../../README.agent.md) を参照してください。**
 
 # YuanBingKe（ybkk-AIOS）· エンタープライズ AI リソース管理プラットフォーム（国際版・日本語）
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-01men-ybkkasi-4d09777f/badge.svg)](https://www.tensorblock.co/mcp/servers/github-01men-ybkkasi-4d09777f)
+
 
 YuanBingKe（製品の中国語名: 元冰可）は、**DeepSeek Harness（dsh）の「すべてはプラグイン」アーキテクチャ**上に実装された、
 エンタープライズ AI リソース管理プラットフォームです。MCP サービス、スキル、エージェント、AI アプリケーション、

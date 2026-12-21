@@ -15,6 +15,8 @@
   <a href="https://star-history.com/#01men/ybkkasi&Date"><img src="https://api.star-history.com/svg?repos=01men/ybkkasi&type=Date" alt="Star History" width="120"></a>
 </p>
 
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-01men-ybkkasi-4d09777f/badge.svg)](https://www.tensorblock.co/mcp/servers/github-01men-ybkkasi-4d09777f)
+
 <p align="center">
   <strong>简体中文</strong> · <a href="docs/i18n/en/README.md">English</a> · <a href="README.agent.md">Agent</a>
 </p>
