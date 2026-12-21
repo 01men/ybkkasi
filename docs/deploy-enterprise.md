@@ -54,7 +54,8 @@ npm start -- --port 7300 --data ./data
 > 按下面四条验收即可。
 
 - [ ] `curl -s http://127.0.0.1:7300/api/health` → `{"ok":true,"data":{"status":"ok",...}}`
-      且响应里 `contract.apiRoutes` 为 `499`（口径异常说明装配不全）
+      且 `contract.apiRoutes` 为**正整数**（它是已装配 `/api/` 路由的实时计数，随插件数增减，
+      不按字面值比对；字段缺失或为 `0` 才说明装配不全）
 - [ ] 数据目录已落盘基线：`ls data/platform~bootstrap.json data/txnstore.db` 两个文件都存在
       （`platform~bootstrap.json` 内含 `mode:"baseline"` 与 `orgName`）
 - [ ] `curl -s http://127.0.0.1:7300/api/platform/bootstrap` → `{"ok":true,"data":{"initialPasswordPending":true|false}}`
@@ -175,10 +176,11 @@ node --experimental-strip-types src/main.ts --port 7462 --data /tmp/ybk-deploy-d
 
 # 2) 健康检查（另开一个终端）
 curl -s http://127.0.0.1:7462/api/health
-#    实测输出（截断）：
+#    实测输出（截断；apiRoutes 是当日实测值，随插件数变化，勿按字面比对）：
 #    {"ok":true,"data":{"status":"ok","time":"2026-11-13T05:22:16.988Z",
 #     "contract":{"apiRoutes":499,...}}}
-#    ✔ 怎么判断：ok:true 且 status:"ok" —— REST 网关与路由契约（499 条）已就绪
+#    ✔ 怎么判断：ok:true 且 status:"ok" 且 contract.apiRoutes 为正整数
+#      —— REST 网关与路由契约已就绪（结构判据，任意插件数下同样成立）
 
 # 3) 首启状态
 curl -s http://127.0.0.1:7462/api/platform/bootstrap
