@@ -59,12 +59,15 @@ export function registerBridgeRoutes(ctx: Context, deps: ConsoleRouteDeps): void
     const versionInfo = platformVersionInfo()
     // Q-18：插件清单取实际装配树（ctx.registry 的 fiber 名），不再维护写死清单——
     // 写死清单随新插件上线即漂移（加载屏 29 个 vs 此处 18 个），使同一产品出现两个插件数。
-    // 过滤口径：顶层插件包名（排除插件内注册的 Service 类与 *-tools 工具子插件，二者非独立插件包）。
+    // 过滤口径：顶层插件包名（排除插件内注册的 Service 类、*-tools 工具子插件与
+    // *-scope-adapter 资产归属适配子插件，三者均非独立插件包）。
+    // 2026-12-21：C1 起 5 个域插件各自 ctx.plugin(*ScopeAdapter)，未排除会让 pluginCount
+    // 从 30 涨到 35，与加载屏 29 个插件包、对外文案「30 个插件」三处口径打架。
     const plugins: string[] = []
     try {
       for (const fiber of ctx.registry.values()) {
         const name = (fiber as { name?: string }).name
-        if (!name || /Service$/.test(name) || /-tools$/.test(name)) continue
+        if (!name || /Service$/.test(name) || /-tools$/.test(name) || /-scope-adapter$/.test(name)) continue
         if (!plugins.includes(name)) plugins.push(name)
       }
     } catch { /* registry 不可枚举时退化为空清单，不伪造数字 */ }
