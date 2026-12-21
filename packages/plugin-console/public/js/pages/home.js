@@ -42,7 +42,7 @@ const FEATURES = [
 
 const STATS = [
   { n: 9, unit: '大', lab: '业务域即插即用' },
-  { n: 5, unit: '类', lab: 'AI 资源统一纳管' },
+  { n: 6, unit: '类', lab: 'AI 资源统一纳管' },
   { n: 29, unit: '个', lab: '平台插件并行运转' },
   { n: 1823, unit: '条', lab: '自检断言每次启动全绿' },
 ]
