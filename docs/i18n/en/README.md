@@ -64,6 +64,15 @@ To mount it as a dsh plugin (`web` profile):
 dsh plugin --profile web add github:01men/ybkkasi
 ```
 
+> **⚠️ Known issue (measured 2026-12-22): it installs, but it does not mount.**
+> The command completes (`dsh-enterprise-ops 1.6.0` shows up in the profile dependencies), then dsh
+> reports `27 entries did not activate` — every one with
+> `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`. Entry points here are `packages/*/src/index.ts`,
+> and Node does **not** allow type stripping for `.ts` files under **`node_modules`**
+> (reproduced on dsh 0.2.2-rc.5 with both Node 22.23.4 and Node 24; a local `file:` install reproduces it too).
+> Until that is fixed, use the **source mount** path below or a **standalone instance** (`npm ci && npm start`).
+> Standalone instances, Docker, the demo and the REST API are unaffected.
+
 To start a standalone instance from source, you need Node.js ≥ 22.6:
 
 ```bash

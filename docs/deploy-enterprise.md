@@ -221,6 +221,12 @@ curl -s -X POST http://127.0.0.1:7462/api/auth/login \
 dsh plugin --profile web add github:01men/ybkkasi
 ```
 
+> **⚠️ 已知问题（2026-12-22 实测）：上面这条命令装得上，但挂载不起来，请先走下面的源码挂载。**
+> 失败形态：安装成功（`dsh-enterprise-ops 1.6.0`），dsh 启动报 `27 entries did not activate`，
+> 每条都是 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`。原因是本仓入口为 `packages/*/src/index.ts`，
+> Node 不允许对 **`node_modules` 下的 `.ts`** 做类型剥离（dsh 0.2.2-rc.5 / Node 22.23.4 与 24 均复现，
+> `file:` 本地路径安装同样复现）。此时进度停在「步骤 2 装包成功、步骤 3 启动无插件」。
+
 源码挂载需要可运行的 deepseek-harness 检出、同一个 cordis 实例，并将 `cordis.yml` 的 `<PROJECT_ROOT>` 替换为本仓库的 `file://` 绝对 URL（路径含空格或非 ASCII 字符也需要 URL 编码）。可在本仓库根目录生成 overlay：
 
 ```bash
@@ -242,6 +248,9 @@ pnpm dsh web --patch /tmp/ops-overlay.yml
 
 适用：其他电脑的 dsh 经 `dsh plugin --profile web add github:01men/ybkkasi` 安装本平台后，
 不知道如何配置宿主签发的凭证/口令。整个流程**无需在远程电脑手工编辑任何配置文件**。
+
+> ⚠️ 前提未成立：截至 2026-12-22，该安装形态在 dsh 0.2.2-rc.5 上装得上但不激活
+> （见第三节的已知问题）。本节流程待该问题修复后再按步骤使用。
 
 ### 4.1 宿主侧：签发一次性接入码（管理员，控制台或 CLI）
 
