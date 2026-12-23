@@ -20,5 +20,7 @@
   "吊销": "Révoquer",
   "审批通过": "Approuvé",
   "审批驳回": "Rejeté",
-  "演示模式为只读，不支持写操作。请自行部署后体验完整功能。": "Le mode démo est en lecture seule et n'accepte aucune opération d'écriture. Déployez votre propre instance pour découvrir toutes les fonctionnalités."
+  "演示模式为只读，不支持写操作。请自行部署后体验完整功能。": "Le mode démo est en lecture seule et n'accepte aucune opération d'écriture. Déployez votre propre instance pour découvrir toutes les fonctionnalités.",
+  "请求体超过大小上限（{limit} 字节），请压缩后重试或联系管理员调整 HTTP_MAX_BODY_BYTES": "Le corps de la requête dépasse la limite de taille ({limit} octets). Compressez puis réessayez, ou demandez à l’administrateur d’ajuster HTTP_MAX_BODY_BYTES.",
+  "请求体超过大小上限（{limit} 字节）": "Le corps de la requête dépasse la limite de taille ({limit} octets)"
 }

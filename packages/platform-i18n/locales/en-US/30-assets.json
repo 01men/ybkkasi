@@ -554,5 +554,13 @@
   "入驻审批通过并登记草稿（申请单 {id}，负责人 {owner}，代管：{custody}）": "Intake approved and registered as a draft (application {id}, owner {owner}, custody: {custody})",
   "是": "yes",
   "入驻申请被驳回：{reason}": "Intake application rejected: {reason}",
-  "自助入驻登记（申请名称：{name}）": "Self-service intake registration (application name: {name})"
+  "自助入驻登记（申请名称：{name}）": "Self-service intake registration (application name: {name})",
+  "调用超时须为 {min}–{max} 毫秒的整数（当前：{value}）": "Call timeout must be an integer between {min}–{max} ms (got: {value})",
+  "调用超时须为 {min}–{max} 毫秒的整数或 null（当前：{value}）": "Call timeout must be an integer between {min}–{max} ms, or null to use the default (got: {value})",
+  "MCP 服务调用超时（{timeout}ms）；可在服务详情「治理」页或 PATCH /api/mcp/services/:id 的 callTimeoutMs 调整": "MCP service call timed out ({timeout}ms); adjust callTimeoutMs on the service “Governance” tab or via PATCH /api/mcp/services/:id",
+  "该 Skill 没有待复审标记（仅「不带 SKILL.md 的原地换包」会置位）": "This skill has no pending package review flag (only set by an in-place package replacement without SKILL.md)",
+  "v{version} 包复审通过，清除待复审标记": "Package review passed for v{version}; pending-review flag cleared",
+  "；未随包重扫，已标记待复审": "; not rescanned with the package, flagged for review",
+  "Skill「{name}」资源包已原地替换，待复审": "Skill \"{name}\" package replaced in place, review pending",
+  "v{version} 的 skill.zip 在未随包提交新 SKILL.md 的情况下被替换（by {actor}）：静态扫描与审批口径停留在上一版。请核对包内容后到 Skill 详情执行「包复审」清除标记。": "skill.zip of v{version} was replaced without a new SKILL.md (by {actor}): static scanning and approval still reflect the previous version. Verify the package contents, then run “Package review” on the skill detail page to clear the flag."
 }

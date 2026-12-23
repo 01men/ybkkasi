@@ -6,6 +6,7 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { HttpExchange } from '../../../platform-core/src/index.ts'
+import { impliedPointsFor } from '../../../platform-core/src/index.ts'
 import { t } from '../../../platform-i18n/src/index.ts'
 import { ProviderAuthError } from '../../../plugin-iam/src/providers.ts'
 import { PANEL_CONTRACT_VERSION } from '../../../plugin-panel-core/src/index.ts'
@@ -18,6 +19,23 @@ export interface AuthRouteDeps extends ConsoleRouteDeps {
 
 export function registerAuthRoutes(ctx: Context, deps: AuthRouteDeps): void {
   const { http, body, caller, requestOrigin } = deps
+
+  /**
+   * 会话用户载荷（I1-5）：permissions 为令牌快照原样；impliedPermissions 是蕴含闭包的
+   * 展开结果（持写/治理点额外视同持有的读点，与 rest-gate 判定面单点同源）——前端
+   * session.can() 镜像消费，导航/操作入口与后端闸门保持同一判定结果。旧客户端忽略
+   * 该字段不受影响（additive）。
+   */
+  const sessionUserPayload = (user: { id: string; username: string; displayName: string; orgId: string; roleIds: string[] }) => {
+    const permissions = ctx.iam.userPermissions(user.id)
+    return {
+      id: user.id, username: user.username, displayName: user.displayName,
+      orgId: user.orgId, roleIds: user.roleIds,
+      roles: user.roleIds.map((roleId) => ctx.iam.roles().get(roleId)?.name).filter(Boolean),
+      permissions,
+      impliedPermissions: impliedPointsFor(permissions),
+    }
+  }
   // -- 健康（含平台契约元信息，#13，2026-10-29） --------------------------------
   // 底座是契约所有者：/api/health 公开暴露面板契约版本 + 能力清单（从已注册路由实时推导，
   // 单一事实源 = declaredRoutes）+ 已配置部门。前台（DeptAI-UI-DSH 等）据此对齐宿主支持面，
@@ -95,12 +113,7 @@ export function registerAuthRoutes(ctx: Context, deps: AuthRouteDeps): void {
         token: result.token,
         refreshToken: result.refreshToken,
         expiresAt: result.record.expiresAt,
-        user: {
-          id: user.id, username: user.username, displayName: user.displayName,
-          orgId: user.orgId, roleIds: user.roleIds,
-          roles: user.roleIds.map((roleId) => ctx.iam.roles().get(roleId)?.name).filter(Boolean),
-          permissions: ctx.iam.userPermissions(user.id),
-        },
+        user: sessionUserPayload(user),
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -154,12 +167,7 @@ export function registerAuthRoutes(ctx: Context, deps: AuthRouteDeps): void {
         token: result.session.token,
         refreshToken: result.session.refreshToken,
         expiresAt: result.session.access.expiresAt,
-        user: {
-          id: user.id, username: user.username, displayName: user.displayName,
-          orgId: user.orgId, roleIds: user.roleIds,
-          roles: user.roleIds.map((roleId) => ctx.iam.roles().get(roleId)?.name).filter(Boolean),
-          permissions: ctx.iam.userPermissions(user.id),
-        },
+        user: sessionUserPayload(user),
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -176,12 +184,7 @@ export function registerAuthRoutes(ctx: Context, deps: AuthRouteDeps): void {
         token: result.session.token,
         refreshToken: result.session.refreshToken,
         expiresAt: result.session.access.expiresAt,
-        user: {
-          id: user.id, username: user.username, displayName: user.displayName,
-          orgId: user.orgId, roleIds: user.roleIds,
-          roles: user.roleIds.map((roleId) => ctx.iam.roles().get(roleId)?.name).filter(Boolean),
-          permissions: ctx.iam.userPermissions(user.id),
-        },
+        user: sessionUserPayload(user),
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -305,12 +308,7 @@ export function registerAuthRoutes(ctx: Context, deps: AuthRouteDeps): void {
         return
       }
       const user = ctx.iam.users().get(result.userId)!
-      const sessionUser = {
-        id: user.id, username: user.username, displayName: user.displayName,
-        orgId: user.orgId, roleIds: user.roleIds,
-        roles: user.roleIds.map((roleId) => ctx.iam.roles().get(roleId)?.name).filter(Boolean),
-        permissions: ctx.iam.userPermissions(user.id),
-      }
+      const sessionUser = sessionUserPayload(user)
       // 登录成功落库后按暂存的 OIDC 授权请求（heng_ops_sso_oidc_req，与授权请求同为 5 分钟有效）回到
       // 授权页继续 consent——AI 应用发起的「先登录再授权」流才能闭环；无暂存则进控制台
       render(t('登录成功'), `<div class="ok">✓</div><h2>${t('欢迎回来，{name}', { name: escapeHtml(user.displayName) })}</h2><p>${t('正在继续…')}</p>`,
@@ -370,12 +368,7 @@ else if(nx&&/^https?:\\/\\/(localhost|127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2[
         token: result.session.token,
         refreshToken: result.session.refreshToken,
         expiresAt: result.session.access.expiresAt,
-        user: {
-          id: user.id, username: user.username, displayName: user.displayName,
-          orgId: user.orgId, roleIds: user.roleIds,
-          roles: user.roleIds.map((roleId) => ctx.iam.roles().get(roleId)?.name).filter(Boolean),
-          permissions: ctx.iam.userPermissions(user.id),
-        },
+        user: sessionUserPayload(user),
       })
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
@@ -402,6 +395,7 @@ else if(nx&&/^https?:\\/\\/(localhost|127\\.|10\\.|192\\.168\\.|172\\.(1[6-9]|2[
       ...(info.userId !== undefined ? { userId: info.userId } : {}),
       name: info.name,
       permissions: info.permissions,
+      impliedPermissions: impliedPointsFor(info.permissions),
       actChain: info.actChain,
     })
   }, { access: 'authenticated' })

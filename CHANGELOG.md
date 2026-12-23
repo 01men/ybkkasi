@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### 稳定性与安全加固批次（v1.7.0 · 迭代 1，I1-1～I1-6，2026-12-24）
+
+六项缺口逐条来自《外网仓能力补全·迭代建议方案》迭代 1 的核实结论，全部向后兼容、缺省行为不变；每项配 selftest 回归断言（本轮新增 51 条，全量 2038 条；REST 路由 519 → 521、落地页/加载屏/首页三处口径同步）。
+
+- **MCP 调用超时按服务可配（I1-1）**：`REAL_TRANSPORT_TIMEOUT_MS` 不再写死 10 秒——服务记录新增可选 `callTimeoutMs`（1000–600000 毫秒，null/缺省回落缺省），生效口径为「服务自设 → `MCP_CALL_TIMEOUT_MS` → 平台缺省 10 秒」。写入口严格校验（越界/非数字 400 且不落库），读侧宽松夹取（存量脏数据不抛错）；属运行参数，在线可直接改、不触发重新验证，修改经 PATCH 落审计；超时报错带生效值与调整指引（服务详情「治理 → 运行参数」或 `PATCH /api/mcp/services/:id`）。
+- **请求体大小上限（I1-2）**：主分发读体阶段即计数（content-length 预检 + chunked 读入计数），超限先排空剩余请求体（最多 10 秒，防连接重置后客户端读不到响应）再回 `413 PAYLOAD_TOO_LARGE`。缺省 64MiB、`HTTP_MAX_BODY_BYTES` 可调、上限夹取 1GiB；dsh-bridge 挂载旁路（`/dsh-bridge/*`）与 connect 本地配置页（1MiB）同一闸门收敛，不再无上限整包读入。
+- **Permissions-Policy 与可信代理（I1-3）**：全部响应新增 `permissions-policy` 全拒绝基线（随 `SECURITY_HEADERS` 开关启停）；`x-forwarded-proto` / `x-forwarded-for` 仅在直连对端为可信代理（回环 ∪ `TRUSTED_PROXY_CIDRS`，与 intake 数据通道同名同义）时采信——此前任何直连者伪造 `x-forwarded-proto: http` 即可骗出 308 跳转与 HSTS。新增共享纯函数 `isTrustedProxy` / `resolveClientIp` / `isSecureRequest`（迭代 2 传输底座消费）。
+- **审计链平台内校验（I1-4）**：新增 `GET /api/audit/verify`（audit.read）——按 createdAt 序逐条核对前驱接续与内容哈希重算，定位首个断裂点（`brokenAt`：删除/乱序 → prev-hash-mismatch，篡改 → hash-mismatch）；前链时代无 hash 记录跳过计入 `legacySkipped`。诚实边界：链尾之后的整段删除仍需导出 ndjson 尾值 `_chainTip` 外部对账兜底。审计页新增「链完整性校验」入口。
+- **写→读权限蕴含闭包（I1-5）**：rest-gate 蕴含表升级为注册表 + 传递闭包；plugin-iam 装配期按权限目录推导「写/治理点 → 同前缀读点」（动词白名单 write/submit/approve/publish/offline/deploy/decide/admin/freeze/apply；invoke/use/fetch/check/send 等使用型动词不蕴含，防越权扩大），目标点必须真实存在于目录。登录/SSO/refresh 响应新增 `impliedPermissions` 下发同一闭包，前端 `session.can()` 镜像消费——仅持 `agent.write` 的自定义角色此后可过 `agent.read` 门禁；内置角色均已成对持有，零行为变化。
+- **Skill 包原地替换待复审（I1-6）**：不带新 SKILL.md 的「仅换包」此后置 `packageUnreviewed` 标记并触发审计中心告警（静态扫描与审批口径停留在上一版而包内容已变更）；新增 `POST /api/skills/:id/package/review`（skill.publish——作者换包、管理员复核）清除标记；带内容换包走既有重扫链路不置位。Skill 详情页显示待复审徽章与复审按钮。
+
+**新增配置项**：`HTTP_MAX_BODY_BYTES`（64MiB）、`TRUSTED_PROXY_CIDRS`（仅回环）、`MCP_CALL_TIMEOUT_MS`（10000）。无数据迁移，全部新字段可选。
+
+**升级注意（行为变化）**
+
+- 反代不在本机且未配 `TRUSTED_PROXY_CIDRS` 的部署：直连对端不再被视为可信代理，`x-forwarded-*` 转发头不再被采信——308 明文跳转与 HSTS 将按直连语义（不跳转、不下发）。同机反代与隧道（回环）不受影响。
+- 只持写点（无同域读点）的自定义角色新获得对应只读路由：受影响路由为各域 `.read` 门禁（agent / mcp.service / skill / app / nas / iam.org / iam.user / authn.principal / authn.oidc / mcp.permgroup / connector.connection / nas.authz / usage / modelgw / market / approval / flow / exec / workforce / panel / platform.update 的读面）。内置角色无变化。
+- 超过 64MiB 的请求体将被 413 拒绝（可调 `HTTP_MAX_BODY_BYTES`）；现有 Skill base64 包与 NAS 上传在缺省上限内不受影响。
+
 ### 安全修复：dws CLI 桥命令注入（2026-12-23，外部报告）
 
 - **面板「钉钉同步」的 dws CLI 桥不再经 shell 调命令**（`packages/plugin-panel-core/src/dws.ts`）。此前把

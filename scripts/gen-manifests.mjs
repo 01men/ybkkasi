@@ -135,6 +135,8 @@ const PLUGINS = [
       'GET /api/audit/logs（?traceId= 全链 trace 精确检索，W3-T5 §14） · GET /api/audit/summary',
       // W3-T5 §14：审计 ndjson 流式导出（append-only，行序=时间序，附尾行 _chainTip；权限点同 audit.read）
       'GET /api/audit/export?since=&until=（application/x-ndjson；哈希链可校验导出）',
+      // I1-4（2026-12-24）：平台内哈希链校验——逐条核对前驱接续与内容哈希，定位首个断裂点 brokenAt
+      'GET /api/audit/verify（平台内哈希链校验；链尾之后的整段删除仍需外部对账 _chainTip 兜底）',
       'GET/POST /api/audit/alert-rules · PATCH /api/audit/alert-rules/:id · GET /api/audit/alerts · POST /api/audit/alerts/:id/read · POST /api/audit/alerts/read-all',
       'GET /api/audit/cost?groupBy=app|agent|org|date',
       'GET /api/approvals · GET /api/approvals/sla · POST /api/approvals/:id/decide · DELETE /api/approvals/:id（仅驳回单可删）',
@@ -255,6 +257,8 @@ const PLUGINS = [
       'POST /api/skills/:id/approve|publish|deprecate|install|uninstall|rate|download',
       'GET /api/skills/:id/package?version=（拉取 skill.zip；NAS 模式经网关 fs_download 中转）',
       'PATCH /api/skills/:id（修订待审条目） · DELETE /api/skills/:id（下架移除） · PUT /api/skills/:id/package（版本包上传/替换）',
+      // I1-6（2026-12-24）：不带 SKILL.md 的原地换包置 packageUnreviewed + 告警；本端点（skill.publish）复审清除
+      'POST /api/skills/:id/package/review（包复审：清除仅换包留下的待复审标记）',
       'GET/PUT /api/skill-storage（包存储后端配置，写需 skill.storage.write）',
     ],
     tools: ['skill_search', 'skill_submit', 'skill_approve', 'skill_publish', 'skill_install', 'skill_deprecate', 'skill_mine', 'skill_update', 'skill_package_replace', 'skill_get', 'skill_package'],

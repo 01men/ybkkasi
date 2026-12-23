@@ -554,5 +554,13 @@
   "入驻审批通过并登记草稿（申请单 {id}，负责人 {owner}，代管：{custody}）": "Intégration approuvée et enregistrée en brouillon (demande {id}, responsable {owner}, gestion par procuration : {custody})",
   "是": "oui",
   "入驻申请被驳回：{reason}": "Demande d'intégration rejetée : {reason}",
-  "自助入驻登记（申请名称：{name}）": "Enregistrement par intégration en libre-service (nom de la demande : {name})"
+  "自助入驻登记（申请名称：{name}）": "Enregistrement par intégration en libre-service (nom de la demande : {name})",
+  "调用超时须为 {min}–{max} 毫秒的整数（当前：{value}）": "Le délai d’appel doit être un entier entre {min} et {max} ms (reçu : {value})",
+  "调用超时须为 {min}–{max} 毫秒的整数或 null（当前：{value}）": "Le délai d’appel doit être un entier entre {min} et {max} ms, ou null pour la valeur par défaut (reçu : {value})",
+  "MCP 服务调用超时（{timeout}ms）；可在服务详情「治理」页或 PATCH /api/mcp/services/:id 的 callTimeoutMs 调整": "Appel au service MCP expiré ({timeout} ms) ; ajustez callTimeoutMs dans l’onglet « Gouvernance » du service ou via PATCH /api/mcp/services/:id",
+  "该 Skill 没有待复审标记（仅「不带 SKILL.md 的原地换包」会置位）": "Ce skill n’a pas de marqueur de revue de package en attente (posé uniquement par un remplacement sans SKILL.md)",
+  "v{version} 包复审通过，清除待复审标记": "Revue de package v{version} validée ; marqueur en attente levé",
+  "；未随包重扫，已标记待复审": " ; sans re-scan du package, marqué pour revue",
+  "Skill「{name}」资源包已原地替换，待复审": "Le package du skill « {name} » a été remplacé en place, revue en attente",
+  "v{version} 的 skill.zip 在未随包提交新 SKILL.md 的情况下被替换（by {actor}）：静态扫描与审批口径停留在上一版。请核对包内容后到 Skill 详情执行「包复审」清除标记。": "Le skill.zip de v{version} a été remplacé sans nouveau SKILL.md (par {actor}) : l’analyse statique et la validation reflètent encore la version précédente. Vérifiez le contenu du package, puis lancez « Revue de package » sur la page de détail du skill pour lever le marqueur."
 }

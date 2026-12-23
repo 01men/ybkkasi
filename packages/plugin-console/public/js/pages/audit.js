@@ -34,7 +34,38 @@ export async function renderAudit(content, params, ctx) {
   if (tab === 'cost') await renderCost()
 
   async function renderLogs() {
-    $('#audit-actions').innerHTML = ''
+    // I1-4：平台内哈希链校验入口——逐条核对前驱接续与内容哈希，定位首个断裂点
+    $('#audit-actions').innerHTML = `<button class="btn btn-default" id="audit-verify">${icon('shield', 14)}${esc(rqI18n.t('链完整性校验'))}</button>`
+    const verifyBtn = $('#audit-verify')
+    if (verifyBtn) verifyBtn.onclick = async (e) => {
+      const btn = e.currentTarget
+      btn.classList.add('btn-loading')
+      try {
+        const result = await api.get('/api/audit/verify')
+        openModal({
+          title: rqI18n.t('审计哈希链校验'),
+          body: result.brokenAt
+            ? `
+              <div class="muted-box mb-14" style="border-color:var(--danger-border);background:var(--danger-bg)">${icon('alert', 15)} <b>${esc(rqI18n.t('链在以下记录处断裂'))}</b></div>
+              <div class="desc-grid">
+                <div class="desc-item"><span class="k">${esc(rqI18n.t('断裂记录'))}</span><span class="v mono">${esc(result.brokenAt.id)}</span></div>
+                <div class="desc-item"><span class="k">${esc(rqI18n.t('断裂类型'))}</span><span class="v">${esc(rqI18n.t(result.brokenAt.reason === 'prev-hash-mismatch' ? '前驱哈希不接续（疑似删除/乱序）' : '内容哈希不匹配（疑似篡改）'))}</span></div>
+                <div class="desc-item"><span class="k">${esc(rqI18n.t('期望值'))}</span><span class="v mono fs-12">${esc(result.brokenAt.expected ?? '')}</span></div>
+                <div class="desc-item"><span class="k">${esc(rqI18n.t('实际值'))}</span><span class="v mono fs-12">${esc(result.brokenAt.actual ?? '')}</span></div>
+                <div class="desc-item"><span class="k">${esc(rqI18n.t('断裂前校验通过'))}</span><span class="v">${esc(rqI18n.t('{n} 条', { n: result.checked }))}</span></div>
+              </div>`
+            : `
+              <div class="muted-box mb-14" style="border-color:var(--ok-border);background:var(--ok-bg)">${icon('check', 15)} <b>${esc(rqI18n.t('哈希链完整：无篡改与断链'))}</b></div>
+              <div class="desc-grid">
+                <div class="desc-item"><span class="k">${esc(rqI18n.t('校验通过'))}</span><span class="v">${esc(rqI18n.t('{n} 条', { n: result.checked }))}</span></div>
+                <div class="desc-item"><span class="k">${esc(rqI18n.t('前链时代记录（跳过）'))}</span><span class="v">${esc(rqI18n.t('{n} 条', { n: result.legacySkipped }))}</span></div>
+                <div class="desc-item"><span class="k">${esc(rqI18n.t('链尾哈希'))}</span><span class="v mono fs-12">${esc(result.headHash || '—')}</span></div>
+              </div>
+              <div class="form-hint mt-8">${esc(rqI18n.t('诚实边界：链尾之后被整段删除的场景本校验无法察觉，重要对账请以导出 ndjson 的尾值 _chainTip 外部比对为准。'))}</div>`,
+          foot: `<button class="btn btn-primary" data-ok>${esc(rqI18n.t('关闭'))}</button>`,
+        })
+      } catch (error) { toast(error.message, 'error') } finally { btn.classList.remove('btn-loading') }
+    }
     const body = $('#audit-body')
     body.innerHTML = `
       <div class="filter-bar">

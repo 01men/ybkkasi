@@ -89,6 +89,14 @@ export interface SkillRecord extends RecordBase {
   /** 弃用/强制下架原因（下架分析口径：随记录持久化，详情与看板可见）。 */
   deprecatedReason?: string
   deprecatedAt?: string
+  /**
+   * 包原地替换待复审（I1-6，2026-12-24）：不带新 SKILL.md 换包（不触发重扫重审）后置 true——
+   * 静态扫描与审批口径停留在上一版，包内容却已变更。审计中心同步告警；复审
+   * （POST /api/skills/:id/package/review，skill.publish）清除；带内容换包走重扫链路不置位。
+   */
+  packageUnreviewed?: boolean
+  /** 最近一次「仅换包」的时间（待复审标记的溯源字段）。 */
+  packageReplacedAt?: string
   stats: { downloads: number; installs: number; rating: number; ratingCount: number }
   ratings: Array<{ userId: string; stars: number; at: string }>
   cover: string
@@ -608,14 +616,39 @@ export class SkillHubService extends Service {
       versions: versions as SkillVersion[],
       // 重扫出现警告级发现 → 风险等级升为 high（需要安全加签的语义）；无警告时保持原等级
       ...(rescan?.hasWarn && skill.riskLevel !== 'high' ? { riskLevel: 'high' as const } : {}),
+      // I1-6：不带内容的「仅换包」置待复审（扫描/审批口径停留在旧版）；带内容走重扫链路则清除标记
+      ...(rescan
+        ? { packageUnreviewed: false, packageReplacedAt: new Date().toISOString() }
+        : { packageUnreviewed: true, packageReplacedAt: new Date().toISOString() }),
     })
     this.ctx.platformBus.emit(PlatformEvents.SkillPackageReplaced, {
       skillId, name: updated.name, version: target.version, actor: actor.name, actorId: actor.id,
       asAdmin: opts?.asAdmin === true, storage: packageInfo.storage, sizeBytes: packageInfo.sizeBytes,
-      ...(rescan ? { rescanned: true, findings: rescan.findings.length, hasWarn: rescan.hasWarn } : { rescanned: false }),
+      ...(rescan ? { rescanned: true, findings: rescan.findings.length, hasWarn: rescan.hasWarn } : { rescanned: false, unreviewed: true }),
       type: 'skill', slug: updated.slug,
     })
+    // I1-6：仅换包 → 审计中心告警（与弃用存量引用告警同通道），提醒有权限者复审
+    if (!rescan) {
+      this.ctx.audit.fire({
+        severity: 'warning',
+        title: t('Skill「{name}」资源包已原地替换，待复审', { name: updated.name }),
+        message: t('v{version} 的 skill.zip 在未随包提交新 SKILL.md 的情况下被替换（by {actor}）：静态扫描与审批口径停留在上一版。请核对包内容后到 Skill 详情执行「包复审」清除标记。', { version: target.version, actor: actor.name }),
+        resourceType: 'skill',
+        resourceId: skillId,
+      })
+    }
     return updated
+  }
+
+  /**
+   * 包复审（I1-6）：清除「仅换包」留下的待复审标记——复审人须持 skill.publish（上架/下架口径，
+   * 高于作者本人的 skill.submit），动作经 REST 落 changeLog。仅对待复审状态中的 Skill 有意义，
+   * 对干净记录调用是幂等 no-op。
+   */
+  reviewPackage(skillId: string): SkillRecord {
+    const skill = this.requireSkill(skillId)
+    if (!skill.packageUnreviewed) return skill
+    return this.skills().update(skillId, { packageUnreviewed: false })
   }
 
   deprecate(skillId: string, actor: string, note: string, force?: boolean): { skill: SkillRecord; referencingAgents: Array<{ id: string; name: string; owner: string }> } {

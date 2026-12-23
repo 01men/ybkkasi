@@ -203,8 +203,13 @@ async function openSkillDetail(id, ctx, refresh, heatState) {
         <span class="risk-pill ${skill.riskLevel === 'high' ? 'risk-crit' : skill.riskLevel === 'medium' ? 'risk-high' : 'risk-normal'}">${skill.riskLevel === 'high' ? '高风险（需安全加签）' : skill.riskLevel === 'medium' ? '中风险' : '低风险'}</span>
         ${skill.verified ? `<span class="flex" style="gap:4px;align-items:center;color:var(--ok);font-size:12px">${icon('shieldCheck', 14)} Ed25519 验签通过</span>` : ''}
         ${skill.tags.map((tag) => `<span class="badge badge-muted no-dot">${esc(tag)}</span>`).join('')}
+        ${skill.packageUnreviewed ? `<span class="badge badge-warn no-dot">${icon('alert', 12)} ${esc(rqI18n.t('包待复审（原地替换未经重扫）'))}</span>` : ''}
       </div>
       <div class="fs-13" style="line-height:1.7;color:var(--text-2)">${esc(skill.description || skill.summary)}</div>
+      ${skill.packageUnreviewed ? `
+        <div class="muted-box mt-8" style="display:flex;gap:8px;border-color:var(--warn-border);background:var(--warn-bg)">
+          ${icon('alert', 15)}<span>${esc(rqI18n.t('当前版本的 skill.zip 在未随包提交新 SKILL.md 的情况下被原地替换过（{at}）——静态扫描与审批口径停留在上一版，请持上架权限者核对包内容后执行「包复审」。', { at: skill.packageReplacedAt ? timeAgo(skill.packageReplacedAt) : rqI18n.t('时间未知') }))}</span>
+        </div>` : ''}
       ${skill.deprecatedReason ? `
         <div class="muted-box mt-8" style="display:flex;gap:8px;border-color:var(--warn-border);background:var(--warn-bg)">
           ${icon('alert', 15)}<span><b>弃用原因</b>${esc(rqI18n.t('：{reason}{at}', { reason: skill.deprecatedReason, at: skill.deprecatedAt ? `（${timeAgo(skill.deprecatedAt)}）` : '' }))}</span>
@@ -233,6 +238,7 @@ async function openSkillDetail(id, ctx, refresh, heatState) {
       ${skill.status === 'published' && session.can('skill.install') ? `<button class="btn btn-primary" id="sk-install">${icon('plus', 14)}安装到团队</button>` : ''}
       ${canManage(skill) ? `<button class="btn btn-default" id="sk-edit">${icon('edit', 14)}编辑信息</button>` : ''}
       ${canManage(skill) && skill.versions.some((v) => v.status === 'published') ? `<button class="btn btn-default" id="sk-repkg">${icon('refresh', 14)}更新资源包</button>` : ''}
+      ${skill.packageUnreviewed && session.can('skill.publish') ? `<button class="btn btn-primary" id="sk-package-review">${icon('shieldCheck', 14)}${esc(rqI18n.t('包复审'))}</button>` : ''}
       ${session.can('skill.approve') && (current?.status === 'pending_domain' || current?.status === 'pending_security') ? `<button class="btn btn-primary" id="sk-approve">${icon('check', 14)}审批</button>` : ''}
       ${session.can('skill.approve') && current?.status === 'approved' && skill.status !== 'published' ? `<button class="btn btn-primary" id="sk-publish">${icon('send', 14)}上架</button>` : ''}
       ${session.can('skill.publish') && skill.status === 'published' ? `<button class="btn btn-danger-ghost" id="sk-deprecate">${icon('alert', 14)}弃用</button>` : ''}
@@ -333,6 +339,22 @@ async function openSkillDetail(id, ctx, refresh, heatState) {
   if (editBtn) editBtn.onclick = () => openEditModal(skill, ctx, refresh)
   const repkgBtn = drawer.el.querySelector('#sk-repkg')
   if (repkgBtn) repkgBtn.onclick = () => openReplacePackageModal(skill, ctx, refresh)
+  // I1-6：包复审（skill.publish）——确认原地替换的包内容无误后清除待复审标记
+  const packageReviewBtn = drawer.el.querySelector('#sk-package-review')
+  if (packageReviewBtn) packageReviewBtn.onclick = async () => {
+    const confirmed = await confirmDialog({
+      title: rqI18n.t('包复审 · {name} v{version}', { name: skill.name, version: skill.currentVersion }),
+      requireReason: true,
+      confirmText: rqI18n.t('复审通过'),
+      message: rqI18n.t('确认已核对 v{version} 当前 skill.zip 的实际内容与登记口径一致？复审通过将清除「待复审」标记并落审计。', { version: skill.currentVersion }),
+    })
+    if (!confirmed) return
+    try {
+      await api.post(`/api/skills/${skill.id}/package/review`, { reason: confirmed.reason })
+      toast(rqI18n.t('包复审完成，待复审标记已清除'))
+      drawer.close(); refresh?.()
+    } catch (error) { toast(error.message, 'error') }
+  }
   const approveBtn = drawer.el.querySelector('#sk-approve')
   if (approveBtn) approveBtn.onclick = () => {
     const needLevel = current?.status === 'pending_domain' ? 'domain' : 'security'

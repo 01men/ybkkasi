@@ -75,10 +75,24 @@ export interface HttpServerConfig {
   /**
    * 安全响应头（默认开）：全部响应追加 `x-content-type-options: nosniff`、`x-frame-options: SAMEORIGIN`
    * （挂载形态 /rq 与 dsh web 同源，SAMEORIGIN 不影响宿主面同源内嵌；钉钉 H5 微应用为顶层 webview）、
-   * `referrer-policy: strict-origin-when-cross-origin` 与基线 `content-security-policy`（G1-F2）。
+   * `referrer-policy: strict-origin-when-cross-origin`、基线 `content-security-policy`（G1-F2）与
+   * `permissions-policy`（I1-3，全拒绝基线）。
    * `SECURITY_HEADERS=off`（或 config false）一键关闭，对齐 PORTAL_SYNC / IAM_CONNECTOR_AUTO_SYNC 惯例。
    */
   securityHeaders?: boolean
+  /**
+   * 请求体大小上限（I1-2，字节）：读入阶段即计数，超限排空剩余请求体后回 413 PAYLOAD_TOO_LARGE
+   * （此前整包读入无上限，超大请求可耗尽内存）。config 优先 → `HTTP_MAX_BODY_BYTES` → 64MiB，
+   * 上限夹取 1GiB。缺省 64MiB 覆盖现有 Skill base64 包与 NAS 上传。
+   */
+  maxBodyBytes?: number
+  /**
+   * 可信代理白名单（I1-3）：单 IP 或 IPv4 CIDR 列表。仅当请求直连对端命中本白名单（或为回环——
+   * 同机反代与隧道不受影响）时，才采信 `x-forwarded-proto` / `x-forwarded-for` 转发头，防直连伪造
+   * 协议头骗过 308 跳转与 HSTS 下发。config 优先 → `TRUSTED_PROXY_CIDRS`（逗号分隔，与
+   * plugin-console intake 的既有口径同名同义）→ 仅回环。
+   */
+  trustedProxyCidrs?: string[]
 }
 
 /**
@@ -91,6 +105,151 @@ export function corsAllowOriginFor(allowOrigins: readonly string[], originHeader
   let origin = ''
   try { origin = new URL(originHeader).origin } catch { return undefined }
   return allowOrigins.includes(origin) ? origin : undefined
+}
+
+// ---------------------------------------------------------------------------
+// 可信代理与请求体上限（I1-2/I1-3，纯函数导出、selftest 直测）
+// ---------------------------------------------------------------------------
+
+/** 归一化 IP：小写 + IPv4-mapped IPv6（::ffff:a.b.c.d）折叠为 IPv4 形式。 */
+export function normalizeIpOf(address: string): string {
+  const trimmed = address.trim().toLowerCase()
+  return trimmed.startsWith('::ffff:') ? trimmed.slice(7) : trimmed
+}
+
+/** 回环判定（127.0.0.0/8 与 ::1）：同机反代与隧道缺省可信，无需配置。 */
+export function isLoopbackAddress(address: string): boolean {
+  const ip = normalizeIpOf(address)
+  return ip === '::1' || /^127\.\d+\.\d+\.\d+$/.test(ip)
+}
+
+function ipv4ToInt(ip: string): number | undefined {
+  const parts = ip.split('.')
+  if (parts.length !== 4) return undefined
+  let value = 0
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return undefined
+    const n = Number(part)
+    if (n > 255) return undefined
+    value = value * 256 + n
+  }
+  return value >>> 0
+}
+
+/** IPv4 / IPv4 CIDR 匹配（白名单条目为单 IP 时等价 /32）。 */
+export function ipMatchesCidr(ip: string, cidr: string): boolean {
+  const [base = '', bitsRaw] = cidr.split('/')
+  const bits = bitsRaw === undefined ? 32 : Number(bitsRaw)
+  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false
+  const ipInt = ipv4ToInt(normalizeIpOf(ip))
+  const baseInt = ipv4ToInt(normalizeIpOf(base))
+  if (ipInt === undefined || baseInt === undefined) return false
+  if (bits === 0) return true
+  const mask = (0xffffffff << (32 - bits)) >>> 0
+  return (ipInt & mask) === (baseInt & mask)
+}
+
+/** 解析 TRUSTED_PROXY_CIDRS（逗号分隔的单 IP / CIDR；空串为空表）。 */
+export function parseTrustedProxyCidrs(raw: string | undefined): string[] {
+  return String(raw ?? '').split(',').map((item) => item.trim()).filter(Boolean)
+}
+
+/** 可信代理判定（I1-3 核心闸门）：回环恒可信，其余须命中白名单。 */
+export function isTrustedProxy(remoteAddress: string | undefined, cidrs: readonly string[] = []): boolean {
+  if (!remoteAddress) return false
+  if (isLoopbackAddress(remoteAddress)) return true
+  const ip = normalizeIpOf(remoteAddress)
+  return cidrs.some((cidr) => ipMatchesCidr(ip, cidr))
+}
+
+/** x-forwarded-for 单跳归一化：剥 IPv6 方括号与 :port 后缀。 */
+function normalizeForwardedHop(hop: string): string {
+  let value = hop.trim()
+  const bracket = /^\[([^\]]+)\](?::\d+)?$/.exec(value)
+  if (bracket) value = bracket[1]!
+  const v4WithPort = /^(\d+\.\d+\.\d+\.\d+):\d+$/.exec(value)
+  if (v4WithPort) value = v4WithPort[1]!
+  return normalizeIpOf(value)
+}
+
+/**
+ * 客户端 IP 决议：直连对端不可信时一律取 socket 地址（转发头可能是伪造的）；
+ * 可信时取 x-forwarded-for 最右侧的非可信一跳（迭代 2 传输底座 / 审计等消费）。
+ */
+export function resolveClientIp(input: { remoteAddress?: string; forwardedFor?: string }, cidrs: readonly string[] = []): string {
+  const remote = input.remoteAddress ?? ''
+  const fallback = normalizeIpOf(remote) || 'unknown'
+  if (!isTrustedProxy(remote, cidrs)) return fallback
+  const hops = String(input.forwardedFor ?? '').split(',').map(normalizeForwardedHop).filter(Boolean)
+  for (let index = hops.length - 1; index >= 0; index--) {
+    const hop = hops[index]!
+    if (!isTrustedProxy(hop, cidrs)) return hop
+  }
+  return hops[0] ?? fallback
+}
+
+/** 传输安全判定：TLS 直连，或经可信代理且 x-forwarded-proto 首跳为 https。 */
+export function isSecureRequest(input: { encrypted?: boolean; remoteAddress?: string; forwardedProto?: string }, cidrs: readonly string[] = []): boolean {
+  if (input.encrypted) return true
+  if (!isTrustedProxy(input.remoteAddress, cidrs)) return false
+  return String(input.forwardedProto ?? '').split(',')[0]?.trim() === 'https'
+}
+
+/**
+ * 请求体大小上限归一（I1-2）：config / env 值非正数回落缺省，上限夹取 1GiB。
+ * 读侧宽松（存量配置不抛错），写侧无此函数的事——413 只对超限请求本身生效。
+ */
+export function normalizeMaxBodyBytes(value: unknown): number {
+  const DEFAULT_MAX_BODY_BYTES = 64 * 1024 * 1024
+  const CAP_MAX_BODY_BYTES = 1024 * 1024 * 1024
+  const n = typeof value === 'string' ? Number(value) : value
+  if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0) return DEFAULT_MAX_BODY_BYTES
+  return Math.min(Math.floor(n), CAP_MAX_BODY_BYTES)
+}
+
+/**
+ * 排空剩余请求体（I1-2）：回 413 前先消费对端仍在发送的字节（最多 drainTimeoutMs），
+ * 保证客户端读得到错误响应而不是连接被重置；超时销毁连接兜底（恶意慢速发送不再挂住服务）。
+ */
+export function drainRequest(req: IncomingMessage, drainTimeoutMs = 10_000): Promise<void> {
+  return new Promise((resolvePromise) => {
+    if (req.readableEnded || req.destroyed) {
+      resolvePromise()
+      return
+    }
+    const finish = () => {
+      clearTimeout(timer)
+      resolvePromise()
+    }
+    const timer = setTimeout(() => {
+      req.destroy()
+      finish()
+    }, drainTimeoutMs)
+    req.on('data', () => {})
+    req.on('end', finish)
+    req.on('error', finish)
+    req.on('close', finish)
+    req.resume()
+  })
+}
+
+/**
+ * 带上限的原始请求体读取（I1-2 共享面）：dispatch 主链与挂载形态旁路（dsh-bridge
+ * /dsh-bridge/*、connect 配置页）同一闸门。超限时排空并返回 tooLarge，调用方按各自
+ * 响应形态回 413；不重复读 content-length 快路径（调用方自行决定是否预检）。
+ */
+export async function readBoundedRawBody(req: IncomingMessage, maxBodyBytes: number): Promise<{ tooLarge: false; raw: string } | { tooLarge: true; raw: '' }> {
+  const chunks: Buffer[] = []
+  let received = 0
+  for await (const chunk of req) {
+    received += (chunk as Buffer).length
+    if (received > maxBodyBytes) {
+      await drainRequest(req)
+      return { tooLarge: true, raw: '' }
+    }
+    chunks.push(chunk as Buffer)
+  }
+  return { tooLarge: false, raw: Buffer.concat(chunks).toString('utf8') }
 }
 
 const MIME: Record<string, string> = {
@@ -123,6 +282,13 @@ const MIME: Record<string, string> = {
 const CONTENT_SECURITY_POLICY = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' http: https:"
 
 /**
+ * Permissions-Policy 基线（I1-3）：平台自身不消费任何浏览器能力授权面（摄像头/定位/
+ * 支付等），全拒绝声明让嵌套页面（门户 iframe、H5 微应用 webview）也拿不到默认放行。
+ * 与其余安全头同开关（SECURITY_HEADERS=off 一并关闭）。
+ */
+const PERMISSIONS_POLICY = 'accelerometer=(), autoplay=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), payment=(), usb=()'
+
+/**
  * 协议/集成保留前缀（C-10）：/oauth、/.well-known、/mcp 是注册在本服务的协议面；
  * /rq、/dsh-bridge、/auth/entry 仅注册在 dsh webServer（独立宿主下本服务无对应处理器）；
  * /api 是数据面、/docs 是随包文档挂载。命中且无任何路由/静态目录匹配时返回 404 JSON，
@@ -147,8 +313,12 @@ export class HttpServerService extends Service {
   /** 对外挂载前缀：'' 或形如 '/rq'（无尾斜杠）。见 HttpServerConfig.externalBase。 */
   readonly externalBase: string
   private readonly corsAllowOrigins: string[]
-  /** 安全响应头默认开启（nosniff / SAMEORIGIN / Referrer-Policy）；SECURITY_HEADERS=off 或 config 显式 false 关闭。 */
+  /** 安全响应头默认开启（nosniff / SAMEORIGIN / Referrer-Policy / CSP / Permissions-Policy）；SECURITY_HEADERS=off 或 config 显式 false 关闭。 */
   private readonly securityHeaders: boolean
+  /** 请求体上限（I1-2）：config → HTTP_MAX_BODY_BYTES → 64MiB，夹取 ≤1GiB。 */
+  readonly maxBodyBytes: number
+  /** 可信代理白名单（I1-3）：config → TRUSTED_PROXY_CIDRS → 空（仅回环可信）。 */
+  private readonly trustedProxyCidrs: string[]
   /**
    * 路由×权限矩阵（跨插件共享登记处）。register() 对 guarded 声明自动汇入（幂等去重），
    * selftest「RBAC 端点矩阵 100% 越权断言网」据此驱动（review-dsh-agent-panel-v2 Phase 0）。
@@ -167,6 +337,8 @@ export class HttpServerService extends Service {
     this.externalBase = (config.externalBase ?? '').replace(/\/+$/, '')
     this.corsAllowOrigins = config.corsAllowOrigins ?? ['*']
     this.securityHeaders = config.securityHeaders ?? process.env.SECURITY_HEADERS !== 'off'
+    this.maxBodyBytes = normalizeMaxBodyBytes(config.maxBodyBytes ?? process.env.HTTP_MAX_BODY_BYTES)
+    this.trustedProxyCidrs = config.trustedProxyCidrs ?? parseTrustedProxyCidrs(process.env.TRUSTED_PROXY_CIDRS)
     ctx.effect(() => () => {
       void this.stop()
     })
@@ -287,7 +459,13 @@ export class HttpServerService extends Service {
     // Cloudflare Tunnel/反代承接），x-forwarded-proto: http 即代表用户走了明文入口，308 保方法
     // 跳转 HTTPS；未带该头的本机/内网直连与 dsh 挂载形态不受影响。根治仍需边缘层
     // 「Always Use HTTPS」，此处为源站兜底。HSTS 仅在确认安全传输时下发（明文链路无意义）。
-    const forwardedProto = (req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim() ?? ''
+    // I1-3（2026-12-24）：转发头仅在「直连对端为可信代理」（回环 ∪ TRUSTED_PROXY_CIDRS）时
+    // 采信——此前任何直连者伪造 x-forwarded-proto 即可骗出 308 跳转与 HSTS；同机反代与
+    // 隧道（回环）不受影响，反代不在本机时须配置 TRUSTED_PROXY_CIDRS（发布说明已提示）。
+    const remoteAddress = req.socket.remoteAddress
+    const forwardedProto = isTrustedProxy(remoteAddress, this.trustedProxyCidrs)
+      ? String(req.headers['x-forwarded-proto'] ?? '').split(',')[0]?.trim() ?? ''
+      : ''
     if (forwardedProto === 'http') {
       res.statusCode = 308
       res.setHeader('location', `https://${req.headers.host ?? url.host}${url.pathname}${url.search}`)
@@ -302,6 +480,7 @@ export class HttpServerService extends Service {
       res.setHeader('x-frame-options', 'SAMEORIGIN')
       res.setHeader('referrer-policy', 'strict-origin-when-cross-origin')
       res.setHeader('content-security-policy', CONTENT_SECURITY_POLICY)
+      res.setHeader('permissions-policy', PERMISSIONS_POLICY)
       if (forwardedProto === 'https' || (req.socket as { encrypted?: boolean }).encrypted) {
         res.setHeader('strict-transport-security', 'max-age=31536000; includeSubDomains')
       }
@@ -343,8 +522,36 @@ export class HttpServerService extends Service {
 
     let body: any
     if (method === 'POST' || method === 'PUT' || method === 'PATCH' || method === 'DELETE') {
+      // I1-2 请求体上限：content-length 预检（快路径）+ 读入计数（慢路径，覆盖 chunked），
+      // 超限先排空剩余请求体再回 413——客户端能读到错误响应而不是连接被重置；
+      // 预挂的安全头/no-store/CORS 放行头随 writeHead 自然合并进 413 响应。
+      const declaredLength = Number(req.headers['content-length'])
+      let tooLarge = Number.isFinite(declaredLength) && declaredLength > this.maxBodyBytes
       const chunks: Buffer[] = []
-      for await (const chunk of req) chunks.push(chunk as Buffer)
+      if (!tooLarge) {
+        let received = 0
+        for await (const chunk of req) {
+          received += (chunk as Buffer).length
+          if (received > this.maxBodyBytes) {
+            tooLarge = true
+            break
+          }
+          chunks.push(chunk as Buffer)
+        }
+      }
+      if (tooLarge) {
+        await drainRequest(req)
+        res.writeHead(413, { 'content-type': 'application/json; charset=utf-8' })
+        res.end(JSON.stringify({
+          ok: false,
+          error: {
+            code: 'PAYLOAD_TOO_LARGE',
+            message: t('请求体超过大小上限（{limit} 字节），请压缩后重试或联系管理员调整 HTTP_MAX_BODY_BYTES', { limit: this.maxBodyBytes }),
+            limitBytes: this.maxBodyBytes,
+          },
+        }))
+        return
+      }
       const rawBody = Buffer.concat(chunks).toString('utf8')
       if (rawBody) {
         const contentType = String(req.headers['content-type'] ?? '')

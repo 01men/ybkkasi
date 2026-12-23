@@ -33,6 +33,11 @@ export function registerAuditRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
     })
   })
 
+  // 平台内哈希链校验（I1-4，2026-12-24）：此前只有写入侧链与导出尾值——校验要靠导出后离线做。
+  // 本端点在平台内逐条核对前驱接续与内容哈希重算，定位首个断裂点（brokenAt）；链尾之后的
+  // 整段删除仍需外部对账 _chainTip 兜底（诚实边界见 verifyAuditChain 注释）。
+  guarded('GET', '/api/audit/verify', 'audit.read', () => ctx.audit.verifyChain())
+
   guarded('GET', '/api/audit/summary', 'audit.read', () => ctx.audit.summary())
 
   guarded('GET', '/api/audit/alert-rules', 'audit.read', () => ({ rules: ctx.audit.alertRules().all() }))

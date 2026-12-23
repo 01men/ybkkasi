@@ -4,6 +4,7 @@ base: /api
 endpoints:
   - GET /api/audit/logs（?traceId= 全链 trace 精确检索，W3-T5 §14） · GET /api/audit/summary
   - GET /api/audit/export?since=&until=（application/x-ndjson；哈希链可校验导出）
+  - GET /api/audit/verify（平台内哈希链校验：逐条核对前驱接续与内容哈希，定位首个断裂点 brokenAt；链尾之后的整段删除仍需外部对账 _chainTip 兜底，I1-4 2026-12-24）
   - GET/POST /api/audit/alert-rules · PATCH /api/audit/alert-rules/:id · GET /api/audit/alerts · POST /api/audit/alerts/:id/read · POST /api/audit/alerts/read-all
   - GET /api/audit/cost?groupBy=app|agent|org|date
   - GET /api/approvals · GET /api/approvals/sla · POST /api/approvals/:id/decide · DELETE /api/approvals/:id（仅驳回单可删）

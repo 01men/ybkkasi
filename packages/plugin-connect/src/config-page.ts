@@ -11,6 +11,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import type { Context } from '@deepseek-ai/cordis'
 import { Service } from '@deepseek-ai/cordis'
 import { t } from '../../platform-i18n/src/index.ts'
+import { readBoundedRawBody } from '../../platform-core/src/index.ts'
 import type { ConnectClientService } from './client.ts'
 
 export interface ConfigServerConfig {
@@ -19,6 +20,9 @@ export interface ConfigServerConfig {
 }
 
 const ALLOWED_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]', '[0:0:0:0:0:0:0:1]'])
+
+/** 本地配置页请求体上限（I1-2）：页面只提交小 JSON（宿主地址/接入码/凭证），1MiB 足够且封顶。 */
+const CONFIG_PAGE_MAX_BODY_BYTES = 1024 * 1024
 
 export class ConnectConfigServer extends Service {
   static readonly provide = 'connectConfigServer'
@@ -91,12 +95,12 @@ export class ConnectConfigServer extends Service {
       }
       let body: Record<string, unknown> = {}
       if (method === 'POST') {
-        const raw = await new Promise<string>((resolve) => {
-          const chunks: Buffer[] = []
-          req.on('data', (chunk) => chunks.push(chunk as Buffer))
-          req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
-          req.on('error', () => resolve(''))
-        })
+        // I1-2：本页只收 enroll/setup 登录等小 JSON——1MiB 上限封顶，超限 413（不再无上限读入）
+        const { tooLarge, raw } = await readBoundedRawBody(req, CONFIG_PAGE_MAX_BODY_BYTES)
+        if (tooLarge) {
+          reply(413, { ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: t('请求体超过大小上限（{limit} 字节）', { limit: CONFIG_PAGE_MAX_BODY_BYTES }) } })
+          return
+        }
         if (raw) body = JSON.parse(raw) as Record<string, unknown>
       }
       if (method === 'GET' && url.pathname === '/api/status') {

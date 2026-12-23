@@ -174,6 +174,12 @@ export interface McpServiceRecord extends RecordBase {
   rateLimitPerMin: number
   /** 执行层：real=真实 HTTP 传输；demo=确定性模拟（显式降级，SLO/计费不统计）。 */
   exec: 'real' | 'demo'
+  /**
+   * 调用超时（ms，I1-1，2026-12-24）：服务自设优先 → env MCP_CALL_TIMEOUT_MS → 平台缺省 10 秒；
+   * null/缺省 = 未自设。写入口严格校验（1–600 秒整数，越界/非数字 400 不落库），读侧宽松夹取。
+   * 属运行参数：在线可直接改、不触发重新验证（与 rateLimitPerMin 同口径），修改经 PATCH 落审计。
+   */
+  callTimeoutMs?: number | null
 }
 
 export interface ToolPolicy {
@@ -485,6 +491,8 @@ export class McpService extends Service {
     stability?: number
     /** 显式声明 demo 才使用模拟执行层；缺省一律 real（生态设计 v1.2 第 0 步）。 */
     exec?: 'real' | 'demo'
+    /** 调用超时（I1-1）：1–600 秒整数；null 回落缺省；非数字/越界直接抛错（不落库）。 */
+    callTimeoutMs?: number | null
     /** M0 数据面桥接来源标记（open-connector 等），控制台打「桥接过渡」徽章。 */
     bridgeFrom?: string
     /** 治理字段（契约 §5，可选入参；缺省值见下方 insert——存量记录由启动迁移兜底）。 */
@@ -498,6 +506,9 @@ export class McpService extends Service {
     credentialRef?: string
   }): McpServiceRecord {
     if (!input.name?.trim()) throw new Error(t('服务名称不能为空'))
+    if (input.callTimeoutMs !== undefined && Number.isNaN(strictCallTimeoutMs(input.callTimeoutMs))) {
+      throw new Error(t('调用超时须为 {min}–{max} 毫秒的整数（当前：{value}）', { min: MCP_CALL_TIMEOUT_MIN_MS, max: MCP_CALL_TIMEOUT_MAX_MS, value: String(input.callTimeoutMs) }))
+    }
     const slug = input.slug ?? input.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
     if (this.services().findOne((item) => item.slug === slug)) throw new Error(t('服务标识已存在：{slug}', { slug }))
     // 治理字段枚举校验（契约 §5）：非法值显式报错
@@ -535,22 +546,28 @@ export class McpService extends Service {
       stability: input.stability ?? 0.97,
       rateLimitPerMin: 60,
       exec: input.exec ?? 'real',
+      ...(input.callTimeoutMs !== undefined ? { callTimeoutMs: input.callTimeoutMs } : {}),
       ...(input.bridgeFrom ? { bridgeFrom: input.bridgeFrom } : {}),
     })
   }
 
   /** 通用 PATCH 允许直改的字段（治理归属 ownerEntity 不在列——走专用归属指派端点做资源校验）。 */
   private static readonly UPDATABLE_KEYS = [
-    'name', 'description', 'icon', 'endpoint', 'tools', 'headers', 'rateLimitPerMin', 'category',
+    'name', 'description', 'icon', 'endpoint', 'tools', 'headers', 'rateLimitPerMin', 'category', 'callTimeoutMs',
   ] as const
 
   updateService(id: string, patch: Partial<Pick<McpServiceRecord,
     'name' | 'description' | 'icon' | 'endpoint' | 'tools' | 'headers' | 'rateLimitPerMin' | 'category'
     | 'capabilityId' | 'exposureMode' | 'dataClass' | 'environment' | 'visibility' | 'credentialRef'
+    | 'callTimeoutMs'
   >>): McpServiceRecord {
     const service = this.requireService(id)
     if (service.status === 'online' && patch.tools) {
       throw new Error(t('在线服务修改 Tool Schema 需先灰度新版本（版本不可变原则）'))
+    }
+    // I1-1：调用超时严格校验（null=回落缺省；非数字/越界 400 不落库）。运行参数在线可改，不动 status。
+    if (patch.callTimeoutMs !== undefined && Number.isNaN(strictCallTimeoutMs(patch.callTimeoutMs))) {
+      throw new Error(t('调用超时须为 {min}–{max} 毫秒的整数或 null（当前：{value}）', { min: MCP_CALL_TIMEOUT_MIN_MS, max: MCP_CALL_TIMEOUT_MAX_MS, value: String(patch.callTimeoutMs) }))
     }
     // 治理字段枚举校验（契约 §5）；白名单收敛写入键——REST PATCH 透传 body 的历史行为下
     // 未知键会被盲写进记录，治理字段必须经校验路径（ownerEntity 走专用端点，防绕过资源校验）
@@ -1855,12 +1872,14 @@ export class McpService extends Service {
     const headers = await this.resolveCallHeaders(service)
     // W3-T5 §14：下游 HTTP 转发带 traceparent 头（traceId 缺省不产头——探活/工具发现等旁路面无需）
     if (traceId) headers['traceparent'] = formatTraceparent(traceId)
+    // I1-1：调用超时按服务解析（服务自设 → env MCP_CALL_TIMEOUT_MS → 10 秒缺省），报错带生效值与调整指引
+    const timeoutMs = callTimeoutMsOf(service)
     const call = (sessionId?: string) => this.mcpRequest(service.endpoint, headers, {
       jsonrpc: '2.0',
       id: `dsh-${Date.now()}`,
       method: 'tools/call',
       params: { name: toolName, arguments: args },
-    }, REAL_TRANSPORT_TIMEOUT_MS, sessionId)
+    }, timeoutMs, sessionId)
     try {
       let sessionId: string | undefined
       try {
@@ -1881,7 +1900,9 @@ export class McpService extends Service {
       }
       return { ok: true, result: result?.content ?? result ?? null, tokens: result?.usage?.totalTokens ?? 0, upstreamStatus: status }
     } catch (error) {
-      const message = error instanceof Error ? (error.name === 'AbortError' ? t('MCP 服务调用超时（{timeout}ms）', { timeout: REAL_TRANSPORT_TIMEOUT_MS }) : error.message) : String(error)
+      const message = error instanceof Error ? (error.name === 'AbortError'
+        ? t('MCP 服务调用超时（{timeout}ms）；可在服务详情「治理」页或 PATCH /api/mcp/services/:id 的 callTimeoutMs 调整', { timeout: timeoutMs })
+        : error.message) : String(error)
       return { ok: false, error: message }
     }
   }
@@ -2085,10 +2106,36 @@ export class McpService extends Service {
 // 传输层辅助（real = 真实 HTTP；demo = 确定性伪随机，仅演示）
 // ---------------------------------------------------------------------------
 
-/** real 调用超时（ms）。 */
+/** real 调用超时（ms）：平台缺省值（I1-1 起按服务可配，见 callTimeoutMsOf）。 */
 const REAL_TRANSPORT_TIMEOUT_MS = 10_000
 /** real 探活超时（ms）。 */
 const REAL_PROBE_TIMEOUT_MS = 5_000
+/** 调用超时合法区间（I1-1）：1–600 秒。 */
+export const MCP_CALL_TIMEOUT_MIN_MS = 1_000
+export const MCP_CALL_TIMEOUT_MAX_MS = 600_000
+
+/**
+ * 调用超时严格归一（写入口）：合法整数毫秒原样返回；null 透传（回落缺省）；
+ * 非数字或越界返回 NaN——调用方据此 400，不落库。
+ */
+export function strictCallTimeoutMs(value: unknown): number | null {
+  if (value === null) return null
+  if (typeof value !== 'number' || !Number.isInteger(value)
+    || value < MCP_CALL_TIMEOUT_MIN_MS || value > MCP_CALL_TIMEOUT_MAX_MS) return Number.NaN
+  return value
+}
+
+/**
+ * 生效调用超时（I1-1，读侧宽松）：服务自设 → env MCP_CALL_TIMEOUT_MS → 平台缺省 10 秒；
+ * 自设与环境值都做夹取（存量脏数据不抛错，只收敛进合法区间）。
+ */
+export function callTimeoutMsOf(service: Pick<McpServiceRecord, 'callTimeoutMs'>): number {
+  const clamp = (value: number): number => Math.min(MCP_CALL_TIMEOUT_MAX_MS, Math.max(MCP_CALL_TIMEOUT_MIN_MS, Math.trunc(value)))
+  if (typeof service.callTimeoutMs === 'number' && Number.isFinite(service.callTimeoutMs)) return clamp(service.callTimeoutMs)
+  const envValue = Number(process.env.MCP_CALL_TIMEOUT_MS)
+  if (Number.isFinite(envValue) && envValue > 0) return clamp(envValue)
+  return REAL_TRANSPORT_TIMEOUT_MS
+}
 /** 远端 MCP 会话缓存时长（ms）：到期或服务端报会话失效时重新握手。 */
 const MCP_SESSION_TTL_MS = 5 * 60_000
 

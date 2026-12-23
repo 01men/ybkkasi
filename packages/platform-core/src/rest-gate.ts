@@ -67,25 +67,94 @@ export interface RestGate {
  */
 const IMPLIED_POINTS: Record<string, string> = { 'console.read': 'console.login' }
 // 蕴含表导出（W3-T5）：/mcp bridge tools/list 过滤等非 REST 面与 REST requirePermission
-// 单点同源（此前 platform-core 冻结期只能借桩 host 探针间接取布尔，现可直接消费）
+// 单点同源（此前 platform-core 冻结期只能借桩 host 探针间接取布尔，现可直接消费）。
+// I1-5（2026-12-24）起本常量只是注册表的静态种子快照——运行期权威数据在下方
+// impliedByRegistry（plugin-iam 装配期经 registerImpliedPoints 注入写/治理→读闭包），
+// 新代码请消费 permissionPointAllows / impliedPointsFor，不要遍历本常量。
 export { IMPLIED_POINTS }
 
 /**
+ * 蕴含规则注册表（I1-5 写→读闭包，2026-12-24）：target → 持有即视同持有的基线点集合。
+ * 静态种子 = 演示态批次的两条既有规则（console.read ← console.login）；plugin-iam 装配期
+ * 按权限目录推导「写/治理点 → 同前缀读点」并经 registerImpliedPoints 注入——platform-core
+ * 不反向依赖业务插件的目录（依赖方向铁律），注册表把「规则在哪定义」与「规则怎么判」解耦。
+ * 判定面（permissionPointAllows）与前端镜像（plugin-console/public/js/api.js session.can()，
+ * 经登录响应 impliedPermissions 下发同一闭包展开）两处须同步改。
+ */
+const impliedByRegistry = new Map<string, Set<string>>([
+  ['console.read', new Set(['console.login'])],
+])
+
+/** 蕴含注册表缓存的展开闭包（registerImpliedPoints 写入时整体失效）。 */
+const providersClosureCache = new Map<string, Set<string>>()
+
+/** 递归展开 target 的全部基线点（含传递闭包；seen 防环，注册表规则不构成环时为单层展开）。 */
+function providersOf(point: string, seen: Set<string> = new Set()): Set<string> {
+  const cached = providersClosureCache.get(point)
+  if (cached) return cached
+  const result = new Set<string>()
+  const direct = impliedByRegistry.get(point)
+  if (direct) {
+    for (const provider of direct) {
+      if (seen.has(provider)) continue
+      seen.add(provider)
+      result.add(provider)
+      for (const transitive of providersOf(provider, seen)) result.add(transitive)
+    }
+  }
+  providersClosureCache.set(point, result)
+  return result
+}
+
+/** 装配期注入蕴含规则（target → 持有任一 provider 即视同持有 target）。 */
+export function registerImpliedPoints(mapping: Record<string, string | readonly string[]>): void {
+  for (const [point, providers] of Object.entries(mapping)) {
+    const list = typeof providers === 'string' ? [providers] : providers
+    const set = impliedByRegistry.get(point) ?? new Set<string>()
+    for (const provider of list) set.add(provider)
+    impliedByRegistry.set(point, set)
+  }
+  providersClosureCache.clear()
+}
+
+/**
+ * 蕴含展开（I1-5）：给定实际持有的权限集合，返回经蕴含规则（含传递闭包）额外视同持有的
+ * 业务点——登录/会话响应用它下发 impliedPermissions，前端 session.can() 镜像消费，
+ * 前后端与 permissionPointAllows 单点同源。持 '*' 者本就全通，返回空。
+ */
+export function impliedPointsFor(permissions: string[]): string[] {
+  if (permissions.includes('*')) return []
+  const targets: string[] = []
+  for (const point of impliedByRegistry.keys()) {
+    if (permissions.includes(point)) continue
+    for (const provider of providersOf(point)) {
+      if (permissions.includes(provider)) {
+        targets.push(point)
+        break
+      }
+    }
+  }
+  return targets.sort()
+}
+
+/**
  * 权限点判定的共享纯函数（MCP 治理契约 §8/§11，W3-T5 导出）：与 requirePermission
- * 同一判定面（'*' 直通 / 点直持 / 蕴含表命中），供非 REST 面（如 /mcp bridge 的
- * tools/list 过滤探针）单点复用——蕴含表是本模块常量，导出后不再需要借
+ * 同一判定面（'*' 直通 / 点直持 / 蕴含闭包命中），供非 REST 面（如 /mcp bridge 的
+ * tools/list 过滤探针）单点复用——注册表导出后不再需要借
  * createRestGate 的桩 host 间接取布尔（platform-core 冻结期的过渡实现已可替换）。
  *
  * 逗号任一（B12，2026-12-01）：point 可写成 `'agent.approve,agent.offline'`——任一项满足即放行，
- * 每一项各自再走蕴含表。此前一个工具需要「A 或 B」时表达不了，只能在调用点手写判断；
+ * 每一项各自再走蕴含闭包。此前一个工具需要「A 或 B」时表达不了，只能在调用点手写判断；
  * 路由声明里的逗号写法（transition 路由的 auth 矩阵登记）现在与判定面语义一致。
  */
 export function permissionPointAllows(permissions: string[], point: string): boolean {
   const alternatives = point.split(',').map((item) => item.trim()).filter(Boolean)
   return alternatives.some((candidate) => {
-    const impliedBy = IMPLIED_POINTS[candidate]
-    return permissions.includes('*') || permissions.includes(candidate)
-      || (impliedBy !== undefined && permissions.includes(impliedBy))
+    if (permissions.includes('*') || permissions.includes(candidate)) return true
+    for (const provider of providersOf(candidate)) {
+      if (permissions.includes(provider)) return true
+    }
+    return false
   })
 }
 

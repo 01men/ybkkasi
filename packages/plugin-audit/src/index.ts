@@ -188,6 +188,58 @@ export function auditHashOf(record: { prevHash?: string; hash?: string; [key: st
   return sha256Hex(prevHash + canonicalJson(record, AUDIT_HASH_EXCLUDE))
 }
 
+/** 链校验结果（I1-4）：brokenAt 定位首个断裂点；尾部截断需对照导出尾值/外部对账（与既有口径一致）。 */
+export interface AuditChainVerifyResult {
+  checked: number
+  legacySkipped: number
+  headHash: string
+  brokenAt?: {
+    id: string
+    createdAt?: string
+    reason: 'prev-hash-mismatch' | 'hash-mismatch'
+    expected?: string
+    actual?: string
+  }
+}
+
+/**
+ * 审计哈希链校验（I1-4，纯函数、selftest 直测）：按 createdAt 升序（与导出同序）逐条核对
+ * 「前驱接续 + 内容哈希重算」，定位首个断裂点——序号断链/删除中段记录表现为
+ * prev-hash-mismatch，篡改记录内容表现为 hash-mismatch。存量无 hash 字段的前链时代
+ * 记录跳过并计入 legacySkipped（与写入侧 chainTip 初始化的同款容忍，不视为断裂）。
+ * 诚实边界：链尾之后被整段删除的场景本端点无法察觉，仍需导出 ndjson 尾值 _chainTip
+ * 的外部对账兜底（与既有口径一致，不宣称平台内校验可替代）。
+ */
+export function verifyAuditChain(records: Array<{ id?: string; createdAt?: string; prevHash?: string; hash?: string; [key: string]: unknown }>): AuditChainVerifyResult {
+  const ordered = [...records].sort((a, b) => String(a.createdAt ?? '').localeCompare(String(b.createdAt ?? '')))
+  let prevHash = ''
+  let checked = 0
+  let legacySkipped = 0
+  for (const record of ordered) {
+    if (typeof record.hash !== 'string' || record.hash === '') {
+      legacySkipped++
+      continue
+    }
+    const actualPrev = String(record.prevHash ?? '')
+    if (actualPrev !== prevHash) {
+      return {
+        checked, legacySkipped, headHash: prevHash,
+        brokenAt: { id: String(record.id ?? ''), createdAt: record.createdAt, reason: 'prev-hash-mismatch', expected: prevHash, actual: actualPrev },
+      }
+    }
+    const recomputed = auditHashOf(record, actualPrev)
+    if (recomputed !== record.hash) {
+      return {
+        checked, legacySkipped, headHash: prevHash,
+        brokenAt: { id: String(record.id ?? ''), createdAt: record.createdAt, reason: 'hash-mismatch', expected: recomputed, actual: record.hash },
+      }
+    }
+    checked++
+    prevHash = record.hash
+  }
+  return { checked, legacySkipped, headHash: prevHash }
+}
+
 // ---------------------------------------------------------------------------
 // 审批负载卫生与独立规则源（OPT-P2-02，2026-09-12）
 // ---------------------------------------------------------------------------
@@ -600,6 +652,11 @@ export class AuditService extends Service {
       return all.length > 0 ? String(all[all.length - 1]!.hash ?? '') : ''
     }
     return this.chainTip
+  }
+
+  /** 平台内链校验（I1-4）：全量记录过 verifyAuditChain 纯函数（GET /api/audit/verify 消费）。 */
+  verifyChain(): AuditChainVerifyResult {
+    return verifyAuditChain(this.logs().all())
   }
 
   /**

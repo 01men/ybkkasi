@@ -6677,6 +6677,13 @@ try {
       const directHop = await hopReq('/api/health')
       check('QA-01 回归：未带转发协议头的本机直连不跳转、不下发 HSTS',
         directHop.status !== 308 && directHop.headers['strict-transport-security'] === undefined, `${directHop.status}`)
+      // I1-3（2026-12-24）：Permissions-Policy 全拒绝基线随安全头默认下发；回环属可信代理，
+      // QA-01 的 308/HSTS 断言同时就是「可信来源转发头仍被采信」的回归。
+      check('I1-3 默认装配：全部响应带 permissions-policy（全拒绝基线，camera/geolocation/microphone=()）',
+        String(directHop.headers['permissions-policy'] ?? '').includes('camera=()')
+        && String(directHop.headers['permissions-policy'] ?? '').includes('geolocation=()')
+        && String(directHop.headers['permissions-policy'] ?? '').includes('microphone=()'),
+        String(directHop.headers['permissions-policy'] ?? ''))
     } finally {
       await preciseCtx.httpServer.stop()
     }
@@ -10687,6 +10694,259 @@ try {
       /附三：自助闭环/.test(onboardingDoc) && /第 6 步 · 自助闭环/.test(promptText) && selfServiceTools.every((name) => promptText.includes(name) && onboardingDoc.includes(name)),
       selfServiceTools.filter((name) => !promptText.includes(name) || !onboardingDoc.includes(name)).join(','))
   }
+
+// ================================================================ v1.7.0 稳定性与安全加固回归（迭代 1 · I1-1..I1-6）
+section('v1.7.0 加固回归（I1-1 调用超时 / I1-2 请求体上限 / I1-3 可信代理与 Permissions-Policy / I1-4 审计链校验 / I1-5 权限蕴含闭包 / I1-6 Skill 包待复审）')
+{
+  const v17Login = await api('POST', '/api/auth/login', { body: { username: 'admin', password: 'Ybk@2026' } })
+  const v17Admin = v17Login.data.token
+  const v17AdminId = v17Login.data.user.id
+
+  // —— I1-5：写/治理点 → 同前缀读点 蕴含闭包 --------------------------------------------
+  const writeImplies = iam.WRITE_IMPLIES_READ
+  check('I1-5 推导表：写/治理→读条目在列（agent.write→agent.read、mcp.service.deploy→mcp.service.read、platform.update.apply→platform.update.read）',
+    writeImplies['agent.write'] === 'agent.read' && writeImplies['mcp.service.deploy'] === 'mcp.service.read' && writeImplies['platform.update.apply'] === 'platform.update.read')
+  check('I1-5 推导表：使用型动词不蕴含（invoke/use/fetch/check/send/login 均不在表内）',
+    !Object.keys(writeImplies).some((point) => /\.(invoke|use|fetch|check|send|login)$/.test(point)),
+    JSON.stringify(Object.keys(writeImplies).filter((point) => /\.(invoke|use|fetch|check|send|login)$/.test(point))))
+  check('I1-5 推导表：源点与目标点都真实存在于权限目录（不发明不存在的点）',
+    Object.entries(writeImplies).every(([src, dst]) =>
+      iam.PermissionCatalog.some((entry) => entry.point === src) && iam.PermissionCatalog.some((entry) => entry.point === dst)))
+  check('I1-5 推导表：内置角色成对持有所涉读点（闭包对内置角色零行为变化）',
+    ['developer', 'member', 'auditor', 'org_admin', 'resource_admin'].every((code) => {
+      const role = iam.BuiltinRoles.find((r) => r.code === code)
+      return role !== undefined && Object.entries(writeImplies).every(([src, dst]) => !role.permissions.includes(src) || role.permissions.includes(dst))
+    }))
+  check('I1-5 判定面：仅持 agent.write 即通过 agent.read 门禁', platformCore.permissionPointAllows(['agent.write'], 'agent.read') === true)
+  check('I1-5 判定面：蕴含不反向扩大（持 agent.read 不过 agent.write 门禁）', platformCore.permissionPointAllows(['agent.read'], 'agent.write') === false)
+  check('I1-5 判定面：种子规则保留（console.login 仍蕴含 console.read）', platformCore.permissionPointAllows(['console.login'], 'console.read') === true)
+  check('I1-5 判定面：逗号任一与蕴含组合（skill.read,agent.read 任一命中）', platformCore.permissionPointAllows(['agent.write'], 'skill.read,agent.read') === true)
+  check('I1-5 判定面：无中生有仍拒绝（agent.write 不蕴含 skill.read）', platformCore.permissionPointAllows(['agent.write'], 'skill.read') === false)
+  check('I1-5 展开面：impliedPointsFor 对只写角色产出同前缀读点', JSON.stringify(platformCore.impliedPointsFor(['console.login', 'agent.write'])) === JSON.stringify(['agent.read', 'console.read']))
+  check('I1-5 展开面：持 * 者展开为空（本就全通）', platformCore.impliedPointsFor(['*']).length === 0)
+  {
+    const v17Org = (await api('GET', '/api/iam/orgs', { token: v17Admin })).data.find((org) => org)?.id
+    const closureRole = await api('POST', '/api/iam/roles', { token: v17Admin, body: { code: 'v17_write_only', name: '只写探针角色（v1.7.0 自测）', permissions: ['console.login', 'agent.write'] } })
+    check('I1-5 前置：只写自定义角色创建成功', closureRole.ok, JSON.stringify(closureRole.error))
+    const closureUser = await api('POST', '/api/iam/users', { token: v17Admin, body: { username: 'v17_writeonly', displayName: '只写探针', orgId: v17Org, roleIds: [closureRole.data.id] } })
+    const closureLogin = await api('POST', '/api/auth/login', { body: { username: 'v17_writeonly', password: closureUser.data?.initialPassword ?? 'Ybk@2026' } })
+    check('I1-5 会话下发：登录响应含 impliedPermissions（agent.read 在列）',
+      closureLogin.ok && (closureLogin.data.user.impliedPermissions ?? []).includes('agent.read'),
+      JSON.stringify(closureLogin.data?.user?.impliedPermissions))
+    const closureToken = closureLogin.data.token
+    const closureAgents = await api('GET', '/api/agents', { token: closureToken })
+    check('I1-5 REST：仅持 agent.write 的角色可过 agent.read 门禁（GET /api/agents 放行）', closureAgents.ok, JSON.stringify(closureAgents.error))
+    const closureSkills = await api('GET', '/api/skills', { token: closureToken })
+    check('I1-5 REST：蕴含不跨界（未持 skill.read → 403）', closureSkills.status === 403, `status=${closureSkills.status}`)
+    const closureSkillsWrite = await api('POST', '/api/skills', { token: closureToken, body: { name: '越权提交', content: '# x', category: '通用', version: '1.0.0' } })
+    check('I1-5 REST：蕴含不反向扩大写权限（skill.submit 未持有 → 403）', closureSkillsWrite.status === 403, `status=${closureSkillsWrite.status}`)
+    // 留作 I1-6 复审权限探针复用
+    globalThis.__v17ClosureToken = closureToken
+  }
+
+  // —— I1-4：审计链平台内校验 ------------------------------------------------------------
+  const chainVerify = await api('GET', '/api/audit/verify', { token: v17Admin })
+  check('I1-4 校验端点：未篡改的主实例链回 ok（checked>0、无 brokenAt、headHash 为 64 位十六进制）',
+    chainVerify.ok && chainVerify.data.checked > 0 && chainVerify.data.brokenAt === undefined && /^[0-9a-f]{64}$/.test(chainVerify.data.headHash ?? ''),
+    JSON.stringify({ checked: chainVerify.data?.checked, brokenAt: chainVerify.data?.brokenAt }))
+  const chainVerifyDenied = await api('GET', '/api/audit/verify')
+  check('I1-4 校验端点：未鉴权访问被拒（401）', chainVerifyDenied.status === 401, `status=${chainVerifyDenied.status}`)
+  {
+    const mkChainRecord = (index, extra = {}) => {
+      const record = { id: `log-selftest-${index}`, createdAt: new Date(Date.UTC(2026, 11, 24, 0, 0, index)).toISOString(), type: 'change', actorId: 'u1', action: `action-${index}`, resourceType: 'probe', resourceId: `r${index}`, result: 'ok', ...extra }
+      return record
+    }
+    const c1 = mkChainRecord(1)
+    c1.prevHash = ''
+    c1.hash = audit.auditHashOf(c1, '')
+    const c2 = mkChainRecord(2)
+    c2.prevHash = c1.hash
+    c2.hash = audit.auditHashOf(c2, c1.hash)
+    const c3 = mkChainRecord(3)
+    c3.prevHash = c2.hash
+    c3.hash = audit.auditHashOf(c3, c2.hash)
+    const okResult = audit.verifyAuditChain([c3, c1, c2])
+    check('I1-4 纯函数：乱序输入按 createdAt 排序后全链通过（checked=3，headHash=链尾）',
+      okResult.checked === 3 && okResult.legacySkipped === 0 && okResult.brokenAt === undefined && okResult.headHash === c3.hash)
+    const tampered2 = { ...c2, action: 'action-2-tampered' }
+    const tamperResult = audit.verifyAuditChain([c1, tampered2, c3])
+    check('I1-4 纯函数：篡改内容被定位（brokenAt 指向该条，reason=hash-mismatch）',
+      tamperResult.brokenAt?.id === 'log-selftest-2' && tamperResult.brokenAt?.reason === 'hash-mismatch'
+      && tamperResult.brokenAt?.expected === audit.auditHashOf(tampered2, c1.hash) && tamperResult.brokenAt?.actual === tampered2.hash)
+    const broken3 = { ...c3, prevHash: 'deadbeef' }
+    const linkResult = audit.verifyAuditChain([c1, c2, broken3])
+    check('I1-4 纯函数：前驱断链被定位（reason=prev-hash-mismatch，期望=链尾实际=伪造值）',
+      linkResult.brokenAt?.id === 'log-selftest-3' && linkResult.brokenAt?.reason === 'prev-hash-mismatch'
+      && linkResult.brokenAt?.expected === c2.hash && linkResult.brokenAt?.actual === 'deadbeef')
+    const legacy0 = mkChainRecord(0)
+    const legacyResult = audit.verifyAuditChain([legacy0, c1, c2, c3])
+    check('I1-4 纯函数：前链时代无 hash 记录跳过不视为断裂（legacySkipped=1、checked=3）',
+      legacyResult.legacySkipped === 1 && legacyResult.checked === 3 && legacyResult.brokenAt === undefined)
+  }
+
+  // —— I1-1：MCP 调用超时按服务可配 -------------------------------------------------------
+  check('I1-1 纯函数：缺省 10 秒、env 覆盖、服务自设优先、脏值夹取',
+    mcp.callTimeoutMsOf({}) === 10_000
+    && (() => { process.env.MCP_CALL_TIMEOUT_MS = '2500'; const r = mcp.callTimeoutMsOf({}) === 2500 && mcp.callTimeoutMsOf({ callTimeoutMs: 700 }) === 1_000; delete process.env.MCP_CALL_TIMEOUT_MS; return r })()
+    && mcp.callTimeoutMsOf({ callTimeoutMs: 9_000_000 }) === 600_000 && mcp.callTimeoutMsOf({ callTimeoutMs: null }) === 10_000,
+    JSON.stringify({ def: mcp.callTimeoutMsOf({}) }))
+  check('I1-1 纯函数：strictCallTimeoutMs 非法值回 NaN、null 透传、合法值原样',
+    Number.isNaN(mcp.strictCallTimeoutMs('abc')) && Number.isNaN(mcp.strictCallTimeoutMs(500)) && Number.isNaN(mcp.strictCallTimeoutMs(700000))
+    && mcp.strictCallTimeoutMs(null) === null && mcp.strictCallTimeoutMs(1500) === 1500)
+  {
+    let stubDelayMs = 0
+    const slowStub = createServer(async (req, res) => {
+      const raw = await readBody(req)
+      let msg = {}
+      try { msg = JSON.parse(raw) } catch { /* ignore */ }
+      if (msg.method === 'initialize') {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26', capabilities: {} } }))
+        return
+      }
+      if (msg.method === 'tools/call') {
+        setTimeout(() => {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: `slow-echo:${msg.params?.name}` }] } }))
+        }, stubDelayMs)
+        return
+      }
+      res.writeHead(404).end('{}')
+    })
+    await new Promise((resolve) => slowStub.listen(0, '127.0.0.1', resolve))
+    const slowPort = slowStub.address().port
+    try {
+      const v17Org = (await api('GET', '/api/iam/orgs', { token: v17Admin })).data.find((org) => org)?.id
+      const badCreate = await api('POST', '/api/mcp/services', { token: v17Admin, body: { name: '超时非法服务', slug: 'v17-bad-timeout', orgId: v17Org, endpoint: `http://127.0.0.1:${slowPort}/mcp`, transport: 'http', mode: 'external', exec: 'real', callTimeoutMs: 500, tools: [{ name: 'slow_query', description: '慢查询', inputSchema: { type: 'object' }, riskLevel: 'read' }] } })
+      check('I1-1 写入口严格：越界超时（500ms）创建被拒 400 且不落库', badCreate.status === 400, JSON.stringify(badCreate.error))
+      const slowSvc = await api('POST', '/api/mcp/services', { token: v17Admin, body: { name: '慢服务（超时可配自测）', slug: 'v17-slow-svc', orgId: v17Org, endpoint: `http://127.0.0.1:${slowPort}/mcp`, transport: 'http', mode: 'external', exec: 'real', callTimeoutMs: 1000, tools: [{ name: 'slow_query', description: '慢查询', inputSchema: { type: 'object' }, riskLevel: 'read' }] } })
+      check('I1-1 创建自设超时落库（callTimeoutMs=1000）', slowSvc.ok && slowSvc.data.callTimeoutMs === 1000, JSON.stringify(slowSvc.error))
+      const slowId = slowSvc.data.id
+      await api('POST', '/api/mcp/perm-groups', { token: v17Admin, body: { name: 'v17 慢服务放行', policies: { [slowId]: { allowedTools: '*', constraints: {} } }, subjects: [{ type: 'user', id: v17AdminId, name: 'admin' }] } })
+      await api('POST', `/api/mcp/services/${slowId}/verify`, { token: v17Admin })
+      await api('POST', `/api/mcp/services/${slowId}/deploy`, { token: v17Admin, body: { version: '1.0.0', changelog: '超时可配自测首发' } })
+      stubDelayMs = 3000
+      const timeoutInvoke = await api('POST', '/api/mcp/invoke', { token: v17Admin, body: { serviceId: slowId, tool: 'slow_query', args: {} } })
+      check('I1-1 超时生效：自设 1 秒的慢工具提前超时（报错含生效值与调整指引）',
+        timeoutInvoke.ok && timeoutInvoke.data.status === 'error' && String(timeoutInvoke.data.error ?? '').includes('1000ms') && String(timeoutInvoke.data.error ?? '').includes('callTimeoutMs'),
+        JSON.stringify(timeoutInvoke.data?.error))
+      const badPatchSmall = await api('PATCH', `/api/mcp/services/${slowId}`, { token: v17Admin, body: { callTimeoutMs: 500 } })
+      const badPatchType = await api('PATCH', `/api/mcp/services/${slowId}`, { token: v17Admin, body: { callTimeoutMs: 'abc' } })
+      const badPatchHuge = await api('PATCH', `/api/mcp/services/${slowId}`, { token: v17Admin, body: { callTimeoutMs: 700000 } })
+      check('I1-1 写入口严格：PATCH 越界/非数字一律 400', badPatchSmall.status === 400 && badPatchType.status === 400 && badPatchHuge.status === 400,
+        `${badPatchSmall.status}/${badPatchType.status}/${badPatchHuge.status}`)
+      const afterBadPatches = await api('GET', '/api/mcp/services', { token: v17Admin })
+      const afterBadRecord = afterBadPatches.data.services.find((s) => s.id === slowId)
+      check('I1-1 写入口严格：非法值不落库（仍为 1000）', afterBadRecord?.callTimeoutMs === 1000, String(afterBadRecord?.callTimeoutMs))
+      const nullPatch = await api('PATCH', `/api/mcp/services/${slowId}`, { token: v17Admin, body: { callTimeoutMs: null } })
+      check('I1-1 PATCH null 回落缺省（落库 null，生效值回到平台缺省）', nullPatch.ok && nullPatch.data.callTimeoutMs === null)
+      const raisePatch = await api('PATCH', `/api/mcp/services/${slowId}`, { token: v17Admin, body: { callTimeoutMs: 30000 } })
+      check('I1-1 在线调整超时即时生效（运行参数：不触发重新验证，状态仍 online）',
+        raisePatch.ok && raisePatch.data.callTimeoutMs === 30000 && raisePatch.data.status === 'online', JSON.stringify({ st: raisePatch.data?.status, ct: raisePatch.data?.callTimeoutMs }))
+      const auditAfterPatch = await api('GET', '/api/audit/logs?resourceId=' + encodeURIComponent(slowId) + '&limit=100', { token: v17Admin })
+      check('I1-1 超时修改落审计（mcp.service.update 变更留痕）',
+        auditAfterPatch.ok && (auditAfterPatch.data.items ?? []).some((log) => log.action === 'mcp.service.update'))
+      stubDelayMs = 11_000
+      const slowInvoke = await api('POST', '/api/mcp/invoke', { token: v17Admin, body: { serviceId: slowId, tool: 'slow_query', args: {} } })
+      check('I1-1 调大后成功：11 秒慢工具在 30 秒自设下放行（旧 10 秒硬上限不再拦截）',
+        slowInvoke.ok && slowInvoke.data.status === 'ok' && JSON.stringify(slowInvoke.data.result).includes('slow-echo:slow_query'),
+        JSON.stringify(slowInvoke.data?.error))
+    } finally {
+      await new Promise((resolve) => slowStub.close(() => resolve()))
+    }
+  }
+
+  // —— I1-2 / I1-3：请求体上限 + 可信代理 + Permissions-Policy ------------------------------
+  check('I1-2 纯函数：上限归一（缺省 64MiB / 字符串数字可解析 / 非法回落缺省 / 1GiB 封顶）',
+    platformCore.normalizeMaxBodyBytes(undefined) === 64 * 1024 * 1024
+    && platformCore.normalizeMaxBodyBytes('2048') === 2048
+    && platformCore.normalizeMaxBodyBytes(0) === 64 * 1024 * 1024
+    && platformCore.normalizeMaxBodyBytes('abc') === 64 * 1024 * 1024
+    && platformCore.normalizeMaxBodyBytes(2 * 1024 * 1024 * 1024) === 1024 * 1024 * 1024)
+  check('I1-3 纯函数：可信代理判定（回环恒可信、外网缺省不可信、CIDR 命中/不命中）',
+    platformCore.isTrustedProxy('127.0.0.1') === true && platformCore.isTrustedProxy('::1') === true
+    && platformCore.isTrustedProxy('::ffff:127.0.0.1') === true && platformCore.isTrustedProxy('203.0.113.9') === false
+    && platformCore.isTrustedProxy('10.1.2.3', ['10.0.0.0/8']) === true && platformCore.isTrustedProxy('11.1.2.3', ['10.0.0.0/8']) === false)
+  check('I1-3 纯函数：客户端 IP 决议（不可信忽略转发头；可信取最右非可信一跳）',
+    platformCore.resolveClientIp({ remoteAddress: '203.0.113.9', forwardedFor: '1.2.3.4' }) === '203.0.113.9'
+    && platformCore.resolveClientIp({ remoteAddress: '127.0.0.1', forwardedFor: '203.0.113.9, 127.0.0.1' }) === '203.0.113.9')
+  check('I1-3 纯函数：传输安全判定（不可信来源伪造 x-forwarded-proto: https 无效）',
+    platformCore.isSecureRequest({ remoteAddress: '203.0.113.9', forwardedProto: 'https' }) === false
+    && platformCore.isSecureRequest({ remoteAddress: '127.0.0.1', forwardedProto: 'https' }) === true
+    && platformCore.isSecureRequest({ encrypted: true, remoteAddress: '203.0.113.9', forwardedProto: 'http' }) === true)
+  {
+    const hardenDir = join(DATA_DIR, 'v17-harden')
+    await mkdir(hardenDir, { recursive: true })
+    const hardenCtx = new Context()
+    const hardenPort = (await freePort()) ?? 7398
+    await hardenCtx.plugin(platformCore, { dataDir: hardenDir, http: { port: hardenPort, maxBodyBytes: 4096, securityHeaders: false }, startHttp: false })
+    await hardenCtx.httpServer.start()
+    try {
+      const hardenBase = `http://127.0.0.1:${hardenCtx.httpServer.port}`
+      const bigPayload = 'x'.repeat(8192)
+      const overDeclared = await fetch(`${hardenBase}/api/health`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: bigPayload })
+      const overDeclaredBody = await overDeclared.json().catch(() => null)
+      check('I1-2 集成：超限请求（content-length 预检）回 413 且客户端读得到 JSON 错误体',
+        overDeclared.status === 413 && overDeclaredBody?.error?.code === 'PAYLOAD_TOO_LARGE' && overDeclaredBody.error.limitBytes === 4096,
+        `${overDeclared.status} ${JSON.stringify(overDeclaredBody)}`)
+      const chunkedPromise = new Promise((resolve, reject) => {
+        const r = httpRequest({ host: '127.0.0.1', port: hardenCtx.httpServer.port, method: 'POST', path: '/api/health', headers: { 'transfer-encoding': 'chunked', 'content-type': 'application/json' } }, (res) => {
+          const chunks = []
+          res.on('data', (c) => chunks.push(c))
+          res.on('end', () => resolve({ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }))
+        })
+        r.on('error', reject)
+        for (let i = 0; i < 8; i++) r.write('x'.repeat(1024))
+        r.end()
+      })
+      const overChunked = await chunkedPromise
+      check('I1-2 集成：chunked 无 content-length 的超限请求同样回 413（读入计数生效）',
+        overChunked.status === 413 && overChunked.body.includes('PAYLOAD_TOO_LARGE'), `${overChunked.status} ${overChunked.body.slice(0, 80)}`)
+      const withinLimit = await fetch(`${hardenBase}/api/health`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{"a":1}' })
+      check('I1-2 集成：限内请求不受影响（未被 413 拦截，最小装配无该路由回 404）', withinLimit.status === 404, `status=${withinLimit.status}`)
+      const headersOff = await fetch(`${hardenBase}/api/health`)
+      check('I1-3 集成：SECURITY_HEADERS=off 时 permissions-policy 与既有安全头一并关闭',
+        headersOff.headers.get('permissions-policy') === null && headersOff.headers.get('x-content-type-options') === null && headersOff.headers.get('content-security-policy') === null)
+    } finally {
+      await hardenCtx.httpServer.stop()
+    }
+  }
+
+  // —— I1-6：Skill 包原地替换待复审 -------------------------------------------------------
+  {
+    const v17Org = (await api('GET', '/api/iam/orgs', { token: v17Admin })).data.find((org) => org)?.id
+    const i16Submit = await api('POST', '/api/skills', { token: v17Admin, body: { name: 'v17 复审探针技能', summary: 'I1-6 待复审自测', content: '# v17 复审探针\n\n## 步骤\n1. 占位', category: '办公提效', version: '1.0.0' } })
+    check('I1-6 前置：探针技能提交进入待审批', i16Submit.ok && i16Submit.data.status === 'pending_approval', JSON.stringify(i16Submit.error))
+    const i16Id = i16Submit.data.id
+    await api('POST', `/api/skills/${i16Id}/approve`, { token: v17Admin, body: { decision: 'approve', level: 'domain', opinion: 'I1-6 自测' } })
+    // 扫描判定需两级审批时补安全加签（低风险技能此调用被拒也不影响后续——publish 前状态为准）
+    await api('POST', `/api/skills/${i16Id}/approve`, { token: v17Admin, body: { decision: 'approve', level: 'security', opinion: 'I1-6 自测' } })
+    const i16Publish = await api('POST', `/api/skills/${i16Id}/publish`, { token: v17Admin, body: {} })
+    check('I1-6 前置：探针技能上架', i16Publish.ok && i16Publish.data.status === 'published')
+    const i16Zip = Buffer.from('PK\x03\x04i16-package-content', 'latin1').toString('base64')
+    const i16Replace = await api('PUT', `/api/skills/${i16Id}/package`, { token: v17Admin, body: { packageBase64: i16Zip } })
+    check('I1-6 仅换包（不带 SKILL.md）：落库成功且置待复审标记（packageUnreviewed=true）',
+      i16Replace.ok && i16Replace.data.skill.packageUnreviewed === true && !!i16Replace.data.skill.packageReplacedAt,
+      JSON.stringify({ unreviewed: i16Replace.data?.skill?.packageUnreviewed }))
+    const i16Alerts = await api('GET', '/api/audit/alerts', { token: v17Admin })
+    check('I1-6 仅换包：告警入审计中心（含技能名与复审指引）',
+      i16Alerts.ok && JSON.stringify(i16Alerts.data.alerts).includes('v17 复审探针技能') && JSON.stringify(i16Alerts.data.alerts).includes('待复审'))
+    const i16ReviewDenied = await api('POST', `/api/skills/${i16Id}/package/review`, { token: globalThis.__v17ClosureToken, body: {} })
+    check('I1-6 复审权限：无 skill.publish 的角色被拒（403）', i16ReviewDenied.status === 403, `status=${i16ReviewDenied.status}`)
+    const i16Review = await api('POST', `/api/skills/${i16Id}/package/review`, { token: v17Admin, body: { reason: 'I1-6 复审通过' } })
+    check('I1-6 复审接口：skill.publish 持有者复审清除标记',
+      i16Review.ok && i16Review.data.skill.packageUnreviewed === false, JSON.stringify(i16Review.error))
+    const i16ReviewAgain = await api('POST', `/api/skills/${i16Id}/package/review`, { token: v17Admin, body: { reason: '重复复审' } })
+    check('I1-6 复审接口：干净记录再复审被拒（400，无标记可清）', i16ReviewAgain.status === 400, `status=${i16ReviewAgain.status}`)
+    const i16ReplaceRescan = await api('PUT', `/api/skills/${i16Id}/package`, { token: v17Admin, body: { packageBase64: i16Zip, content: '# v17 复审探针\n\n## 步骤\n1. 重扫后的新内容' } })
+    check('I1-6 带内容换包：走重扫链路不置位（packageUnreviewed=false）',
+      i16ReplaceRescan.ok && i16ReplaceRescan.data.skill.packageUnreviewed === false)
+    const i16Detail = await api('GET', `/api/skills/${i16Id}`, { token: v17Admin })
+    check('I1-6 详情可见：重扫后的版本内容已写回（findings 与 content 同步）',
+      i16Detail.ok && (i16Detail.data.versions?.find((v) => v.version === i16Detail.data.currentVersion)?.content ?? '').includes('重扫后的新内容'))
+  }
+}
+
 
   section('凭证零进平台（红线一 · T-24 全目录扫描）')
   // SIGTERM 触发 main.ts 的 flushNow（把内存中的待写集合全部原子落盘）后退出，

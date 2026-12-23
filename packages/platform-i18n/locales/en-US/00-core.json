@@ -20,5 +20,7 @@
   "吊销": "Revoke",
   "审批通过": "Approved",
   "审批驳回": "Rejected",
-  "演示模式为只读，不支持写操作。请自行部署后体验完整功能。": "Demo mode is read-only and does not accept write operations. Deploy your own instance to experience the full product."
+  "演示模式为只读，不支持写操作。请自行部署后体验完整功能。": "Demo mode is read-only and does not accept write operations. Deploy your own instance to experience the full product.",
+  "请求体超过大小上限（{limit} 字节），请压缩后重试或联系管理员调整 HTTP_MAX_BODY_BYTES": "Request body exceeds the size limit ({limit} bytes). Compress and retry, or ask the administrator to adjust HTTP_MAX_BODY_BYTES.",
+  "请求体超过大小上限（{limit} 字节）": "Request body exceeds the size limit ({limit} bytes)"
 }

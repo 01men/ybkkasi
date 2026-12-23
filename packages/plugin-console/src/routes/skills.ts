@@ -220,8 +220,18 @@ export function registerSkillRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
     }
     const result = await ctx.skillHub.replacePackage(skill.id, packageBase64, { id: info.userId ?? info.principalId, name: info.name }, { asAdmin, ...(content !== undefined ? { content } : {}) })
     const pkg = result.versions.find((item) => item.version === result.currentVersion)?.package
-    changeLog(exchange, 'skill.package.replace', 'skill', skill.id, skill.name, t('v{version} 资源包重传（{storage}{size}）', { version: result.currentVersion, storage: pkg?.storage === 'nas' ? 'NAS' : t('平台本地'), size: pkg?.sizeBytes !== undefined ? t(' · {bytes}B', { bytes: pkg.sizeBytes }) : '' }) + (content !== undefined ? t('；已随包重扫') : ''))
+    changeLog(exchange, 'skill.package.replace', 'skill', skill.id, skill.name, t('v{version} 资源包重传（{storage}{size}）', { version: result.currentVersion, storage: pkg?.storage === 'nas' ? 'NAS' : t('平台本地'), size: pkg?.sizeBytes !== undefined ? t(' · {bytes}B', { bytes: pkg.sizeBytes }) : '' }) + (content !== undefined ? t('；已随包重扫') : t('；未随包重扫，已标记待复审')))
     return { skill: result, package: pkg }
+  })
+
+  /** 包复审（I1-6，2026-12-24）：清除「仅换包」（不带 SKILL.md 的原地替换）留下的待复审标记。
+   *  复审口径 = skill.publish（上架/下架权，高于作者本人的 skill.submit）——作者换包、管理员复核。 */
+  guarded('POST', '/api/skills/:id/package/review', 'skill.publish', (exchange) => {
+    const skill = ctx.skillHub.detail(exchange.params['id']!)
+    if (!skill.packageUnreviewed) throw new Error(t('该 Skill 没有待复审标记（仅「不带 SKILL.md 的原地换包」会置位）'))
+    const result = ctx.skillHub.reviewPackage(skill.id)
+    changeLog(exchange, 'skill.package.review', 'skill', skill.id, result.name, t('v{version} 包复审通过，清除待复审标记', { version: result.currentVersion }))
+    return { skill: result }
   })
 
   guarded('POST', '/api/skills/:id/deprecate', 'skill.publish', (exchange) => {

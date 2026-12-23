@@ -143,6 +143,12 @@ Restart=always
     01men/ybkk-AIOS 迁移至本仓，2026-10-14），重启 dsh 宿主。
   - Agent 亦可在会话中直接说「检查平台更新」/「升级平台」（`update_status` / `update_check` / `update_apply` 工具）。
 - **对外发布**：用 Nginx 等反代 7300 并做 TLS；平台自身按 Bearer 令牌鉴权。
+  反代**不在本机**时须配置 `TRUSTED_PROXY_CIDRS`（可信代理白名单，单 IP 或 IPv4 CIDR 逗号分隔）：
+  仅命中白名单或回环来源的请求才采信 `x-forwarded-proto` / `x-forwarded-for`（明文口 308 跳转、
+  HSTS 与客户端 IP 判定，v1.7.0 I1-3）——不配置时这些转发头按不可信忽略，反代 HTTPS 链路的
+  308 跳转与真实来源 IP 不可得。同机反代与隧道（回环来源）无需配置。同批新增
+  `HTTP_MAX_BODY_BYTES`（请求体上限，缺省 64MiB）与 `MCP_CALL_TIMEOUT_MS`（MCP 调用超时缺省，
+  服务级 callTimeoutMs 优先），详见《协议键中文对照总表》4.1。
 - **企业定制**（按需）：钉钉真实连接器（`mode: real` + `apiBase`，控制台「组织与账号 → 三方集成」配置）。
   三方接入支持**同 provider 多主体多实例**：同一钉钉平台可接入多家企业主体（各自一套
   corpId/appKey/appSecret），配置以实例 id 寻址、按 `provider|corpId` 唯一（重复主体拒绝），

@@ -60,13 +60,22 @@ export const session = {
     if (this.isDemo) return demoProfile.readonlyPermissions ?? []
     return this.user?.permissions ?? []
   },
+  /** 蕴含闭包镜像（I1-5）：登录响应下发的 impliedPermissions——持写/治理点额外视同持有的读点，
+   *  与后端 rest-gate 判定面单点同源（impliedPointsFor 展开），不在此手抄第二份规则表。 */
+  get impliedPermissions() {
+    if (this.isDemo) return []
+    return this.user?.impliedPermissions ?? []
+  },
   can(point) {
     // 与权威判定面同步（platform-core rest-gate.ts permissionPointAllows，两处须同步改）：
-    // ① console.read 蕴含规则——真实用户持 console.login 即视为持控制台只读基线，导航不因改点消失；
+    // ① 蕴含闭包——console.read ← console.login 与「写/治理点 → 同前缀读点」都经
+    //    impliedPermissions 下发（旧会话快照无该字段时退回直持 + console.login 特判，行为不回退）；
     // ② 逗号任一（B12）——'a.b,c.d' 任一项满足即放行。
     const permissions = this.permissions
+    const implied = this.impliedPermissions
     return String(point).split(',').map((item) => item.trim()).filter(Boolean).some((candidate) =>
       (candidate === 'console.read' && permissions.includes('console.login'))
+      || implied.includes(candidate)
       || permissions.includes('*') || permissions.includes(candidate))
   },
 }

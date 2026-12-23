@@ -43,7 +43,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Service } from '@deepseek-ai/cordis'
 import { t } from '../../platform-i18n/src/index.ts'
-import type { HttpServerService } from '../../platform-core/src/index.ts'
+import { readBoundedRawBody, type HttpServerService } from '../../platform-core/src/index.ts'
 // W5 宿主桥窄端口：webServer 触点全部经端口类型 + adapter（createHostWebPort），
 // 本文件不再直接感知 dsh webServer 的具体形状；dsh 升级只需改 adapter + 重跑
 // 契约测试（packages/plugin-dsh-bridge/tests/host-bridge.contract.mjs）。
@@ -380,11 +380,19 @@ export function apply(ctx: Context, config: DshBridgeConfig = {}) {
   }
 
   const readBody = async (req: IncomingMessage): Promise<Record<string, unknown>> => {
-    const chunks: Buffer[] = []
-    for await (const chunk of req) chunks.push(chunk as Buffer)
-    const raw = Buffer.concat(chunks).toString('utf8')
+    // I1-2：挂载形态旁路面与主分发同一请求体上限（httpServer 实例上的 maxBodyBytes），
+    // 超限 throw 由各调用点的 .catch 统一回 413——不再无上限整包读入。
+    const { tooLarge, raw } = await readBoundedRawBody(req, httpServer.maxBodyBytes)
+    if (tooLarge) throw new Error(t('请求体超过大小上限（{limit} 字节）', { limit: httpServer.maxBodyBytes }))
     if (!raw) return {}
     try { return JSON.parse(raw) as Record<string, unknown> } catch { return {} }
+  }
+
+  /** readBody 超限失败的统一响应（调用点 .catch 挂接）：与主分发 dispatch 的 413 形态一致。 */
+  const readBodyTooLarge = (res: ServerResponse) => (error: unknown): void => {
+    if (res.writableEnded) return
+    res.writeHead(413, { 'content-type': 'application/json; charset=utf-8' })
+    res.end(JSON.stringify({ ok: false, error: { code: 'PAYLOAD_TOO_LARGE', message: error instanceof Error ? error.message : String(error) } }))
   }
 
   const cookieAttrs = (token: string, maxAge: number): string =>
@@ -439,7 +447,7 @@ export function apply(ctx: Context, config: DshBridgeConfig = {}) {
           } catch (error) {
             json(400, { ok: false, error: { code: 'INVALID_TICKET', message: error instanceof Error ? error.message : String(error) } })
           }
-        })
+        }).catch(readBodyTooLarge(res))
         return
       }
       if (req.method === 'GET' && endpoint === 'status') {
@@ -459,7 +467,7 @@ export function apply(ctx: Context, config: DshBridgeConfig = {}) {
           if (!sessionId) { json(400, { ok: false, error: { code: 'BAD_REQUEST', message: 'missing sessionId' } }); return }
           const okFlag = binding.bindSession(sessionId, req.headers.cookie)
           json(okFlag ? 200 : 401, { ok: okFlag, data: { bound: okFlag } })
-        })
+        }).catch(readBodyTooLarge(res))
         return
       }
       // 宿主 Cookie → 平台会话直通（部门面板/控制台 SPA 零二次登录，review-dsh-agent-panel-v2 宿主打通）：

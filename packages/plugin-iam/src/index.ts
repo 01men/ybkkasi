@@ -9,6 +9,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { Service } from '@deepseek-ai/cordis'
 import {
   PlatformEvents, newId, sha256Hex, generateSecret, mask,
+  registerImpliedPoints,
   type Collection, type RecordBase,
 } from '../../platform-core/src/index.ts'
 import { t } from '../../platform-i18n/src/index.ts'
@@ -377,6 +378,34 @@ export const PermissionCatalog: Array<{ point: string; label: string; group: str
   { point: 'workforce.invoke', label: '数字员工受控调用（认领/续租/受控执行）', group: '数字员工' },
   { point: 'workforce.accept', label: '数字员工交付验收（提交/决定）', group: '数字员工' },
 ]
+
+/**
+ * 写/治理点 → 同前缀读点 的蕴含闭包（I1-5，2026-12-24）：持有写或治理动作点即视同持有
+ * 同前缀的读点——此前只发「agent.write 不发 agent.read」的自定义角色会被本域全部只读路由
+ * 拒之门外（能管理却看不到，治理上说不通）。推导规则：
+ * 1. 动词白名单 = 写与治理语义（write/submit/approve/publish/offline/deploy/decide/admin/
+ *    freeze/apply）；使用型动词（invoke/use/fetch/check/send/login/read/manage）不蕴含——
+ *    防「可调用/可查看自身」被放大成「可读管理全集」；
+ * 2. 目标点必须恰好在 PermissionCatalog 中存在（prefix + '.read'），不发明不存在的点；
+ * 3. 内置角色均已成对持有 read/write，闭包对它们零影响——只惠及只发写点的自定义角色。
+ * 推导结果经 registerImpliedPoints 注入 platform-core 判定面（装配期一次）；登录响应经
+ * impliedPointsFor 下发同一闭包给前端 session.can() 镜像。调整动词白名单须同步核对
+ * selftest「蕴含闭包」用例组与 CHANGELOG 受影响路由清单。
+ */
+const WRITE_GOVERNANCE_VERBS = new Set(['write', 'submit', 'approve', 'publish', 'offline', 'deploy', 'decide', 'admin', 'freeze', 'apply'])
+
+export const WRITE_IMPLIES_READ: Record<string, string> = (() => {
+  const catalogPoints = new Set(PermissionCatalog.map((entry) => entry.point))
+  const mapping: Record<string, string> = {}
+  for (const { point } of PermissionCatalog) {
+    const segments = point.split('.')
+    const verb = segments[segments.length - 1] ?? ''
+    if (!WRITE_GOVERNANCE_VERBS.has(verb)) continue
+    const readPoint = [...segments.slice(0, -1), 'read'].join('.')
+    if (readPoint !== point && catalogPoints.has(readPoint)) mapping[point] = readPoint
+  }
+  return mapping
+})()
 
 export const BuiltinRoles: Array<Omit<RoleRecord, 'id' | 'createdAt' | 'updatedAt'>> = [
   { code: 'super_admin', name: '平台超级管理员', builtin: true, description: '拥有全部权限点', permissions: ['*'] },
@@ -2434,6 +2463,15 @@ export const name = 'iam'
 export const inject = ['opsStorage', 'platformBus']
 
 export function apply(ctx: Context) {
+  // I1-5：装配期把「写/治理点 → 同前缀读点」闭包注入 platform-core 判定面（幂等，纯静态推导）。
+  // iam 先于 console/authn 装配（boot-order 门禁保证），首个请求到达前判定面已含全部规则。
+  // 注册表语义 = 目标点 ← 持有即视同持有的基线点：目标是「读点」（持写/治理点即视同持有读），
+  // 与 WRITE_IMPLIES_READ 的「写点 → 读点」推导方向互为反转——多个写点蕴含同一读点时聚合成组。
+  const impliedByReadPoint: Record<string, string[]> = {}
+  for (const [writePoint, readPoint] of Object.entries(WRITE_IMPLIES_READ)) {
+    ;(impliedByReadPoint[readPoint] ??= []).push(writePoint)
+  }
+  registerImpliedPoints(impliedByReadPoint)
   ctx.plugin(IamService)
   ctx.plugin(iamTools)
 }

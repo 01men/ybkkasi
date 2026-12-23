@@ -117,6 +117,14 @@ const COPY = {
     message: '处理本次请求时发生未预期的错误。请稍后重试；若持续出现，请联系平台管理员并附上发生时间。',
     action: null,
   },
+  // I1-2 请求体上限（v1.7.0，2026-12-24）：超限请求回 413——默认 64MiB 覆盖常规上传，
+  // 超大 Skill 包 / NAS 上传被拒时先压缩，确实需要更大上限由管理员调整 HTTP_MAX_BODY_BYTES。
+  PAYLOAD_TOO_LARGE: {
+    tone: 'warn',
+    title: '请求体超过大小上限',
+    message: '本次上传的内容超过平台请求体大小上限（默认 64MiB）。请压缩或拆分后重试；确实需要更大上限，请联系管理员调整 HTTP_MAX_BODY_BYTES。',
+    action: null,
+  },
   // W1 MCP 治理（2026-10-22）：服务创建/更新携带明文敏感头被门禁拒绝——
   // 引导改走「服务凭证」入口（PUT /api/mcp/services/:id/credential），经 Secret Broker 保管、永不明文落库。
   SENSITIVE_HEADERS_FORBIDDEN: {

@@ -261,6 +261,20 @@ async function openServiceDetail(id, ctx) {
           <div class="form-hint mt-8">${esc(rqI18n.t('归属缺失（平台占位）会计入治理待办；应用经「能力绑定」认领后自动回写归属。'))}</div>
         </div>
         <div class="card card-pad mb-14">
+          <div class="card-title mb-8">${icon('clock', 14)} ${esc(rqI18n.t('运行参数'))}</div>
+          <div class="desc-grid">
+            <div class="desc-item"><span class="k">${esc(rqI18n.t('调用超时'))}</span><span class="v"><span class="mono" id="svc-timeout-value">${esc(svcData.callTimeoutMs == null ? rqI18n.t('平台缺省（10 秒；MCP_CALL_TIMEOUT_MS 可覆盖）') : rqI18n.t('{n} 毫秒（服务自设）', { n: fmtNum(svcData.callTimeoutMs) }))}</span></span></div>
+          </div>
+          ${session.can('mcp.service.write') ? `
+          <div class="flex mt-8" style="gap:8px;align-items:center;flex-wrap:wrap">
+            <input class="input" id="svc-timeout-input" type="number" min="1000" max="600000" step="500" value="${svcData.callTimeoutMs ?? ''}" placeholder="1000–600000" style="width:170px" autocomplete="off">
+            <span class="fs-12 text-3">${esc(rqI18n.t('毫秒'))}</span>
+            <button class="btn btn-default btn-sm" id="svc-timeout-save">${icon('check', 13)}${esc(rqI18n.t('保存'))}</button>
+            <button class="btn btn-default btn-sm" id="svc-timeout-reset">${esc(rqI18n.t('恢复缺省'))}</button>
+          </div>` : ''}
+          <div class="form-hint mt-8">${esc(rqI18n.t('慢工具报「调用超时」时在此调大后重试；范围 1000–600000 毫秒。在线修改即时生效、不触发重新验证，修改会落审计。'))}</div>
+        </div>
+        <div class="card card-pad mb-14">
           <div class="flex-between mb-8">
             <div class="card-title">${icon('key', 14)} ${esc(rqI18n.t('下游凭证（Secret Broker）'))}</div>
             ${session.can('mcp.service.write') && !credRef && sensitive.length ? `<button class="btn btn-default btn-sm" id="svc-cred-migrate">${icon('refresh', 13)}${esc(rqI18n.t('凭证迁移'))}</button>` : ''}
@@ -276,6 +290,39 @@ async function openServiceDetail(id, ctx) {
       if (copyEpBtn) copyEpBtn.onclick = () => void copyText(dataplaneEndpoint(svcData))
       const copySnippetBtn = tabBody.querySelector('#dp-copy-snippet')
       if (copySnippetBtn) copySnippetBtn.onclick = () => void copyText(dataplaneSnippet(svcData))
+      // I1-1：调用超时在线调整（运行参数，不触发重新验证；写入口后端严格校验 1000–600000）
+      const renderTimeoutValue = (updated) => {
+        const valueEl = tabBody.querySelector('#svc-timeout-value')
+        if (!valueEl) return
+        valueEl.textContent = updated.callTimeoutMs == null
+          ? rqI18n.t('平台缺省（10 秒；MCP_CALL_TIMEOUT_MS 可覆盖）')
+          : rqI18n.t('{n} 毫秒（服务自设）', { n: fmtNum(updated.callTimeoutMs) })
+      }
+      const saveTimeout = async (raw) => {
+        const trimmed = String(raw ?? '').trim()
+        if (trimmed === '') { toast(rqI18n.t('请输入 1000–600000 之间的毫秒值，或点「恢复缺省」'), 'error'); return }
+        const value = Number(trimmed)
+        if (!Number.isInteger(value) || value < 1000 || value > 600000) { toast(rqI18n.t('调用超时须为 1000–600000 毫秒的整数'), 'error'); return }
+        try {
+          const updated = await api.patch(`/api/mcp/services/${svcData.id}`, { callTimeoutMs: value })
+          svcData.callTimeoutMs = updated.callTimeoutMs ?? null
+          renderTimeoutValue(svcData)
+          toast(rqI18n.t('调用超时已更新为 {n} 毫秒', { n: fmtNum(value) }))
+        } catch (error) { toast(error.message, 'error') }
+      }
+      const saveBtn = tabBody.querySelector('#svc-timeout-save')
+      if (saveBtn) saveBtn.onclick = () => void saveTimeout(tabBody.querySelector('#svc-timeout-input')?.value)
+      const resetBtn = tabBody.querySelector('#svc-timeout-reset')
+      if (resetBtn) resetBtn.onclick = async () => {
+        try {
+          const updated = await api.patch(`/api/mcp/services/${svcData.id}`, { callTimeoutMs: null })
+          svcData.callTimeoutMs = updated.callTimeoutMs ?? null
+          renderTimeoutValue(svcData)
+          const input = tabBody.querySelector('#svc-timeout-input')
+          if (input) input.value = ''
+          toast(rqI18n.t('已恢复平台缺省超时'))
+        } catch (error) { toast(error.message, 'error') }
+      }
     }
     if (tab === 'tools') {
       tabBody.innerHTML = svcData.tools.map((tool) => `
