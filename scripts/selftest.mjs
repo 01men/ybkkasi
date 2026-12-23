@@ -11072,6 +11072,185 @@ try {
   await rm(DATA_DIR, { recursive: true, force: true }).catch(() => {})
 }
 
+// ================================================================ 安全回归：dws CLI 桥命令注入（2026-12-23 外部报告）
+// 报告事实：dws.ts 把用户可控参数（消息正文 / 群名）去掉引号、用双引号包成一行交给 shell:true——
+// POSIX 下双引号拦不住 $(...)、反引号与 $VAR 展开，panel.write 持有者（member 角色即有）在装了
+// dws 的部署上可借 /api/panel/ddws/test、带 ddSync 的消息正文、/ddws/bind 的群名以服务进程身份
+// 执行任意命令。修复：四处 spawn 全部改为参数走 argv、零 shell（Windows 经 npm 垫片解出 JS 入口
+// 由 node 直跑）。本段用假 dws 记录真实 argv，断言载荷字节级原样到达——任何 shell 解释都会让
+// 等值失败；并给全仓 shell:true 立白名单绊线。
+section('安全回归：dws CLI 桥命令注入（参数走 argv，零 shell）')
+{
+  const { mkdtempSync, mkdirSync, writeFileSync, chmodSync, readFileSync: readText, readdirSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const { relative: relativePath, delimiter: PATH_DELIMITER } = await import('node:path')
+  const { spawn: spawnRaw } = await import('node:child_process')
+  const sandbox = mkdtempSync(join(tmpdir(), 'ybkkasi-dws-'))
+  const argvOut = join(sandbox, 'argv.jsonl')
+  // 假 dws：逐次把收到的 argv 追加落盘；各子命令给可判果的输出（login 挂住模拟设备流轮询）。
+  // 注意不能 console.log 后紧跟 process.exit——macOS 上管道 stdout 是异步的，重负载下输出会被
+  // exit 截掉（--version 回空即被误判「未安装」）；一律设 exitCode 自然退出
+  const FAKE_DWS = String.raw`#!/usr/bin/env node
+const fs = require('fs')
+const args = process.argv.slice(2)
+if (process.env.DWS_SELFTEST_ARGV) fs.appendFileSync(process.env.DWS_SELFTEST_ARGV, JSON.stringify(['dws', ...args]) + '\n')
+let out = ''
+let code = 0
+if (args[0] === '--version') {
+  out = 'dws 9.9.9-selftest'
+} else if (args[0] === 'auth' && args[1] === 'status') {
+  out = JSON.stringify({ authenticated: false })
+  code = 1
+} else if (args[0] === 'auth' && args[1] === 'login') {
+  out = 'link: https://login.dingtalk.com/oauth2/device/verify.htm\nauthorization code: STST-CODE'
+  setInterval(() => {}, 1000)
+} else if (args[0] === 'chat' && args[1] === '+chat-messages') {
+  out = JSON.stringify({ ok: true, messages: [{ messageId: 'm1', text: ' hi ', createTime: '2026-12-23 10:00:00' }] })
+} else if (args[0] === 'chat') {
+  out = JSON.stringify({ ok: true })
+} else {
+  console.error('unknown: ' + args.join(' '))
+  code = 2
+}
+if (out) console.log(out)
+process.exitCode = code`
+  // 按真实 npm 装态布设：POSIX 为 sh 垫片（exec node 入口 "$@"），Windows 为 cmd-shim 终行形态——
+  // 两个平台跑自测都走 resolveCli 的真实分支
+  const npmCmdShim = (target) => [
+    '@ECHO off', 'GOTO start', ':find_dp0', 'SET dp0=%~dp0', 'EXIT /b', ':start', 'SETLOCAL', 'CALL :find_dp0', '',
+    'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ') ELSE (', '  SET "_prog=node"',
+    '  SET PATHEXT=%PATHEXT:;.JS;=;%', ')', '',
+    'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\' + target.replace(/\//g, '\\') + '" %*',
+  ].join('\r\n') + '\r\n'
+  const plantCli = (binDir, name, source) => {
+    const entry = `node_modules/zz-selftest-${name}/bin/${name}.js`
+    mkdirSync(join(binDir, entry, '..'), { recursive: true })
+    writeFileSync(join(binDir, entry), source)
+    writeFileSync(join(binDir, name), `#!/bin/sh\nexec "${process.execPath}" "${join(binDir, entry)}" "$@"\n`)
+    chmodSync(join(binDir, name), 0o755)
+    writeFileSync(join(binDir, `${name}.cmd`), npmCmdShim(entry))
+  }
+  plantCli(sandbox, 'dws', FAKE_DWS)
+  const npmOnly = join(sandbox, 'npmonly')
+  mkdirSync(npmOnly)
+  plantCli(npmOnly, 'npm', String.raw`const fs = require('fs')
+if (process.env.DWS_SELFTEST_ARGV) fs.appendFileSync(process.env.DWS_SELFTEST_ARGV, JSON.stringify(['npm', ...process.argv.slice(2)]) + '\n')
+console.log('added 1 package in 1s')`)
+  const recorded = () => readText(argvOut, 'utf8').trim().split('\n').filter(Boolean).map((line) => JSON.parse(line))
+  const realPath = process.env.PATH
+  process.env.DWS_SELFTEST_ARGV = argvOut
+  try {
+    process.env.PATH = `${sandbox}${PATH_DELIMITER}${realPath}`
+    const dws = await import('../packages/plugin-panel-core/src/dws.ts')
+    // ctx 只需 opsStorage.collection().get()（绑定记录读）；每个用例给独立存根
+    const ctxWith = (record) => ({ opsStorage: { collection: () => ({ get: () => record }) } })
+    const cli = new dws.DwsCli(ctxWith(undefined))
+
+    // 报告复现点：POSIX 下这串正文经 shell 会被展开 / 执行，经 argv 必须一字不差
+    const payload = 'reporter 载荷 $(echo INJECTED) `id` $HOME ${HOME} ;|&<> "quoted" \\ end\n第二行\tTab 100%'
+    const sent = await cli.sendToGroup(payload, '自测群 $(x)')
+    const sendArgv = recorded().at(-1)
+    check('安全回归：dws 投递——消息正文与群名字节级原样到达 argv，$(...) / 反引号 / $VAR / 引号 / 换行均未被解释（外部报告复现点）',
+      JSON.stringify(sendArgv) === JSON.stringify(['dws', 'chat', '+send-to-group', '--group', '自测群 $(x)', '--content', payload, '--format', 'json']),
+      JSON.stringify(sendArgv))
+    check('安全回归：dws 投递回执形状不变（group 回显原值 + version 取自 --version）',
+      sent.group === '自测群 $(x)' && sent.version === 'dws 9.9.9-selftest', JSON.stringify(sent))
+    const pulled = await cli.pullLatestMessages(7, '群B')
+    const pullArgv = recorded().at(-1)
+    check('安全回归：dws 拉取——argv 走数组（limit 钳位后的数值为独立参数）+ 输出归一化不回退',
+      JSON.stringify(pullArgv) === JSON.stringify(['dws', 'chat', '+chat-messages', '--group', '群B', '--limit', '7', '--no-reactions', '--format', 'json'])
+      && pulled.length === 1 && pulled[0].messageId === 'm1' && pulled[0].sender === '钉钉成员'
+      && pulled[0].text === 'hi' && pulled[0].createdAt === new Date('2026-12-23T10:00:00').toISOString(),
+      `${JSON.stringify(pullArgv)} ${JSON.stringify(pulled)}`)
+    const dashText = '- 以 - 开头的正文 --format json'
+    await cli.sendToGroup(dashText, 'g2')
+    const dashArgv = recorded().at(-1)
+    check('安全回归：以 - 开头的正文改用 --content=<正文> 连写（防被 CLI 读成新选项的参数注入收口）',
+      dashArgv.includes(`--content=${dashText}`) && !dashArgv.includes('--content') && dashArgv.at(-2) === '--format' && dashArgv.at(-1) === 'json',
+      JSON.stringify(dashArgv))
+    const login = await cli.startLogin()
+    cli.cancelLogin()
+    check('安全回归：设备流登录进程无 shell 直起——激活指令（链接+用户码）照常从 stdout 渐进解析',
+      login.started === true && login.verifyUrl === 'https://login.dingtalk.com/oauth2/device/verify.htm?user_code=STST-CODE' && login.userCode === 'STST-CODE'
+      && JSON.stringify(recorded().at(-1)) === JSON.stringify(['dws', 'auth', 'login', '--device']),
+      JSON.stringify(login))
+    const unboundError = await cli.sendToGroup('x').then(() => '', (error) => error.message)
+    check('安全回归：未绑群 → 诚实抛错「未绑定钉钉群」', /未绑定钉钉群/.test(unboundError), unboundError)
+    const stale = new dws.DwsCli(ctxWith({ id: 'dws', group: '--config=x' }))
+    const staleError = await stale.sendToGroup('x').then(() => '', (error) => error.message)
+    check('安全回归：存量绑定里的脏群名（以 - 开头）投递前被拦，提示重新绑定',
+      /钉钉群不合法.*重新绑定/.test(staleError), staleError)
+    const groupVerdicts = ['-x', 'a\nb', '', 'x'.repeat(201)].map((value) => { try { dws.assertValidGroup(value); return 'reject-expected' } catch { return 'reject' } })
+      .concat(['自测钉钉群', 'cidAbC123==', '群 with space'].map((value) => dws.assertValidGroup(value) === value))
+    check('安全回归：群名校验——以 - 开头 / 含控制字符 / 空 / 超 200 字一律拒绝，中文·会话 ID·空格照常放行',
+      JSON.stringify(groupVerdicts) === JSON.stringify(['reject', 'reject', 'reject', 'reject', true, true, true]), JSON.stringify(groupVerdicts))
+
+    // Windows 启动形态：不碰 cmd——有 .exe 直接 exec；只有 .cmd 则解出 JS 入口由 node 直跑；解不出 → 垫片本体交给 spawn 诚实 EINVAL
+    const exeDir = join(sandbox, 'win-exe')
+    const unknownDir = join(sandbox, 'win-unknown')
+    mkdirSync(exeDir)
+    mkdirSync(unknownDir)
+    // exeDir 同时放 .exe 与合法 .cmd（证同目录 .exe 优先）；unknownDir 只放无关批处理
+    writeFileSync(join(exeDir, 'dws.exe'), '')
+    writeFileSync(join(exeDir, 'dws.cmd'), npmCmdShim('node_modules/zz-selftest-dws/bin/dws.js'))
+    writeFileSync(join(unknownDir, 'dws.cmd'), '@echo off\r\necho hi\r\n')
+    const newShimEntry = dws.parseCmdShimEntry(npmCmdShim('node_modules/x/bin/y.js'))
+    const oldShimEntry = dws.parseCmdShimEntry('@ECHO off\r\n"%~dp0\\node_modules\\npm\\bin\\npm-cli.js" %*\r\n')
+    check('安全回归：npm 垫片解析——cmd-shim 新版（%dp0%）与旧版（%~dp0）终行均解出 JS 入口，无关批处理返回 undefined（不猜）',
+      newShimEntry === 'node_modules\\x\\bin\\y.js' && oldShimEntry === 'node_modules\\npm\\bin\\npm-cli.js'
+      && dws.parseCmdShimEntry('@echo off\r\necho hi\r\n') === undefined, JSON.stringify({ newShimEntry, oldShimEntry }))
+    const viaExe = dws.resolveCli('dws', 'win32', exeDir)
+    const viaShim = dws.resolveCli('dws', 'win32', [sandbox, unknownDir, exeDir].join(';'))
+    const viaUnknown = dws.resolveCli('dws', 'win32', unknownDir)
+    const viaPosix = dws.resolveCli('dws', 'darwin', exeDir)
+    check('安全回归：resolveCli——同目录 .exe 优先于 .cmd；.cmd 解出入口后 file=当前 node；形态不识别 → 垫片本体；无命中 / 非 Windows 恒为裸命令名',
+      viaExe.file === join(exeDir, 'dws.exe') && viaExe.preArgs.length === 0
+      && viaShim.file === process.execPath
+      && JSON.stringify(viaShim.preArgs) === JSON.stringify([join(sandbox, 'node_modules', 'zz-selftest-dws', 'bin', 'dws.js')])
+      && viaUnknown.file === join(unknownDir, 'dws.cmd') && viaUnknown.preArgs.length === 0
+      && viaPosix.file === 'dws' && viaPosix.preArgs.length === 0
+      && dws.resolveCli('dws', 'win32', '').file === 'dws',
+      JSON.stringify({ viaExe, viaShim, viaUnknown, viaPosix }))
+    const shimRun = await new Promise((resolve) => {
+      const child = spawnRaw(viaShim.file, [...viaShim.preArgs, '--version'], { env: { ...process.env } })
+      let stdout = ''
+      child.stdout.on('data', (chunk) => { stdout += chunk })
+      child.on('close', (code) => resolve({ code, stdout: stdout.trim() }))
+    })
+    check('安全回归：Windows .cmd 垫片路线端到端——「解出入口 + node 直跑 + argv」确实能拉起 CLI（launch 在 Windows 的实际形态）',
+      shimRun.code === 0 && shimRun.stdout === 'dws 9.9.9-selftest', JSON.stringify(shimRun))
+
+    // 没有 dws 的 PATH：探测诚实报未安装；一键安装的命令常量只作展示，执行面走 argv
+    // （npm 同为 .cmd 垫片，Windows 同路线）
+    process.env.PATH = npmOnly
+    const before = recorded().length
+    const installed = await cli.install()
+    check('安全回归：未装 dws 时 probe 诚实报未安装（不造假已安装）',
+      JSON.stringify(await cli.probe(true).then((value) => [value.installed, value.version])) === JSON.stringify([false, undefined]), '')
+    check('安全回归：一键安装走 argv（npm install -g dingtalk-workspace-cli 为 3 个独立参数）+ 装后仍探测不到即如实报失败并附手动命令',
+      JSON.stringify(recorded().slice(before)) === JSON.stringify([['npm', 'install', '-g', 'dingtalk-workspace-cli']])
+      && installed.ok === false && installed.message.includes('npm install -g dingtalk-workspace-cli'),
+      `${JSON.stringify(recorded().slice(before))} ${JSON.stringify(installed)}`)
+
+    // 绊线：dws.ts 零 shell；全仓 TS 源里 shell:true 只允许出现在白名单内（参数写死、不可注入的
+    // plugin-update runNpm）。新增 shell:true 必须过审并显式改这里
+    const sourceRoots = ['packages', 'src', 'cli'].map((dir) => join(process.cwd(), dir)).filter((dir) => existsSync(dir))
+    const shellTrueFiles = sourceRoots
+      .flatMap((root) => readdirSync(root, { recursive: true })
+        .filter((file) => file.endsWith('.ts') && !/(^|\/)(node_modules|dist|public)\//.test(file))
+        .map((file) => join(root, file)))
+      .filter((file) => /shell:\s*true/.test(readText(file, 'utf8')))
+      .map((file) => relativePath(process.cwd(), file).split('\\').join('/'))
+    check('安全回归绊线：dws.ts 零 shell:true，且全仓 TS 源 shell:true 白名单仅为 plugin-update/src/git.ts（runNpm，参数写死）',
+      !shellTrueFiles.includes('packages/plugin-panel-core/src/dws.ts')
+      && JSON.stringify(shellTrueFiles) === JSON.stringify(['packages/plugin-update/src/git.ts']), JSON.stringify(shellTrueFiles))
+  } finally {
+    process.env.PATH = realPath
+    delete process.env.DWS_SELFTEST_ARGV
+    await rm(sandbox, { recursive: true, force: true }).catch(() => {})
+  }
+}
+
 // ================================================================ 断言数自校验（落地页对外承诺）
 // 落地页写「N assertions green」，N 必须等于本次实际断言总数。本条自身也计入 results，
 // 因此比较对象是 results.length + 1。断言数随每次新增断言变化，这是唯一不会说谎的口径。

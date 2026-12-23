@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+### 安全修复：dws CLI 桥命令注入（2026-12-23，外部报告）
+
+- **面板「钉钉同步」的 dws CLI 桥不再经 shell 调命令**（`packages/plugin-panel-core/src/dws.ts`）。此前把
+  参数去掉引号、用双引号包成一行交给 `spawn(line, [], { shell: true })`——POSIX 下双引号拦不住
+  `$(...)`、反引号与 `$VAR` 展开，装了 dws 并绑定群的部署上，任何 `panel.write` 持有者（内置 member
+  角色即有）可借 `POST /api/panel/ddws/test` 的正文、带 ddSync 的面板消息、或绑定的群名，以服务进程
+  身份执行任意系统命令。v1.6.0 受影响（v1.5.0 及更早没有该模块）。现四处 spawn 一律参数走 argv、零
+  shell：POSIX 直接 exec；Windows 的 npm `.cmd` 垫片由 `resolveCli` 读出 JS 入口、用当前 node 直跑，
+  垫片形态不识别即如实报「未安装」，绝不回退 shell。
+- **参数注入一并收口**：群名 / 会话 ID 绑定与使用双端校验（非空、≤200 字、无控制字符、不以 `-`
+  开头），存量脏绑定投递前拦截并提示重绑；以 `-` 开头的消息正文改用 `--content=<正文>` 连写，防被
+  CLI 读成别的选项。
+- **全仓 `shell: true` 白名单绊线**：selftest 新增 14 条断言（全量 1987 条），其中一条扫描全部 TS 源，
+  `shell: true` 只允许出现在 `plugin-update/src/git.ts`（`runNpm`，参数写死）。
+
 ### 安全加固：Skill 市场与 Agent 域的越权面收口（2026-12-01）
 
 逐项来自全仓代码审查，每条都配了 selftest 回归断言（本轮新增 51 条，全量 1874 条）。
