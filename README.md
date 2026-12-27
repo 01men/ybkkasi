@@ -51,7 +51,7 @@
 | --- | --- | --- |
 | 先看控制台长什么样 | [demo.ybkkasi.com](https://demo.ybkkasi.com/) | 免登录只读演示，0 安装 |
 | 本机拉起只读演示实例 | `docker compose up -d`（见下） | 一条命令，自动构建镜像，需已装 Docker |
-| 作为 dsh 插件接入 | `dsh plugin --profile web add github:01men/ybkkasi` | 需已有 dsh `web` profile；⚠️ 见下方「接入 dsh」的已知问题 |
+| 作为 dsh 插件接入 | `dsh plugin --profile web add github:01men/ybkkasi` | 需已有 dsh `web` profile；装完即可挂（v1.7.0 起已修） |
 | 源码跑独立实例（开发 / 二次开发） | `npm ci && npm start` | 需 Node.js ≥ 22.6 |
 
 > **本仓库不发布到 npm，这是刻意选择，不是遗漏。** `package.json` 里设了 `private: true`，
@@ -72,8 +72,8 @@ docker compose up -d
 
 打开 [http://localhost:7300](http://localhost:7300)。演示模式会让访客访问实例的只读数据，请仅在隔离的演示环境使用，不要接入真实业务数据。
 
-作为 dsh 插件接入（`web` profile）。⚠️ 先读下方「接入 dsh」的已知问题，这条路目前会因为 Node 的
-类型剥离限制而装得上、跑不起来：
+作为 dsh 插件接入（`web` profile）。入口已随仓库预编译为 `.js`（提交时用 `npm run build` 重新生成），
+装完即可挂载，无需额外构建：
 
 ```bash
 dsh plugin --profile web add github:01men/ybkkasi
@@ -130,14 +130,14 @@ AI 原生组织需要在五个方面重塑生产关系，平台在每一项下�
 
 项目提供 dsh `web` profile 的插件包；仓库声明的兼容范围为 `>=0.1.0-rc.7 <0.3.0`，逐版本登记见 `package.json` 的 `dsh.compatibility.dshReleases`（已实测 `0.1.0-rc.7`、`0.2.1-rc.5`）。
 
-> **⚠️ 已知问题（2026-12-22 实测）：`dsh plugin add` 装得上，但挂载不起来。**
-> `dsh plugin --profile web add github:01men/ybkkasi` 能装成功（`dsh-enterprise-ops 1.6.0` 出现在 profile 依赖里），
-> 但 dsh 启动时报 `27 entries did not activate`，每一条都是
-> `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`——本仓入口是 `packages/*/src/index.ts`，
-> 而 Node 对 **`node_modules` 下的 `.ts` 不允许类型剥离**（dsh 0.2.2-rc.5 / Node 22.23.4 与 Node 24 均复现）。
-> 用 `file:` 本地路径安装同样复现，不是网络或版本范围问题。
-> 在这条路修好之前，请走**源码挂载**（下方）或**独立实例**（`npm ci && npm start`）。
-> 这不影响独立实例、Docker、demo 与 REST API。
+> **已修（2026-12-27 实测）：`dsh plugin add` 装完即可挂载，不再需要 workaround。**
+> 根因是入口为 `packages/*/src/index.ts`，而 Node 不允许对 **`node_modules` 下的 `.ts`** 做类型剥离
+> （此前报 `27 entries did not activate` / `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`）。
+> 现仓库随包**预编译**了同级 `.js` 入口（`packages/*/src/*.js`，由 `npm run build` 生成，仅类型擦除、不改语义），
+> `cordis.patch.yml` 的 26 条与各包 `exports` 均已指向 `.js`。
+> 实测（dsh 0.2.2-rc.5 / Node 22.23.4）：`dsh plugin --profile web add github:01men/ybkkasi` 后启动无未激活条目，
+> `/rq`、`/rq/api/health`、`/rq/docs` 均 200。
+> 仍建议先用独立实例验证；Docker、demo 与 REST API 不受影响。
 
 挂载配置将控制台和 API 放在 dsh Web 服务的 `/rq` 前缀下。远程 dsh 也可通过一次性接入码连接已有平台，凭证与授权范围由管理员管理。接入和部署细节见[部署指南](docs/deploy-enterprise.md)。
 

@@ -1,0 +1,1050 @@
+/**
+ * @dsh-ops/plugin-authn —— 统一认证中心。
+ *
+ * 双轨身份：人（SSO/密码）与机器（Client Credentials）共用一套 Principal 体系。
+ * 令牌：HMAC 签名的短期访问令牌（默认 30min，可刷新），支持吊销与密钥轮换。
+ * 令牌链（on-behalf-of）：用户 → 应用 → Agent → MCP，act 链在令牌中叠加，审计可还原。
+ */
+import { createHmac, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { Service } from '@deepseek-ai/cordis';
+import { PlatformEvents, generateSecret, newId, sha256Hex, } from "../../platform-core/src/index.js";
+import { PermissionCatalog, SYSTEM_ACTOR } from "../../plugin-iam/src/index.js";
+import { t } from "../../platform-i18n/src/index.js";
+import * as authnTools from "./tools.js";
+import { OidcService } from "./oidc.js";
+import { EntryTicketService } from "./entry-ticket.js";
+export * from "./oidc.js";
+export * from "./entry-ticket.js";
+// ---------------------------------------------------------------------------
+// 服务
+// ---------------------------------------------------------------------------
+/** 令牌生命周期基线（auth-identity docs/06）：access 30min + refresh 7d 轮转。 */
+const ACCESS_TTL_MS = 30 * 60_000;
+const REFRESH_TTL_MS = 7 * 24 * 3600_000;
+/**
+ * refresh 轮换宽限窗口（QA 2026-09-08 T-08 / 交接清单 H3）：旧 refresh 轮转后 N 秒内再现
+ * 不判重放，改签发同链新兄弟对——多标签页场景下标签 A 刷新令牌后，标签 B/C 持有的同一旧
+ * token 401 自愈，不再被「重放检测」整链吊销。窗口外再现仍是硬重放：整链吊销（不变）。
+ * 每条已轮转记录的宽限兑换次数上限兜底（防窗口内无限铸造），超限仅拒绝该次请求不吊销链。
+ */
+const REFRESH_GRACE_MS = 30_000;
+const REFRESH_GRACE_MAX_REDEMPTIONS = 10;
+/** 旧签名密钥的验签宽限期：轮换后旧令牌在窗口内仍可验证，宽限期后自然失效（评审 S2）。 */
+const SECRET_GRACE_MS = 24 * 3600_000;
+/** 委托令牌 TTL（MCP 治理契约 §3）：默认 900s，上限 3600s。 */
+const DELEGATION_TTL_DEFAULT_SECONDS = 900;
+const DELEGATION_TTL_MAX_SECONDS = 3600;
+/** act 链（human 之后）跳数上限：超限拒绝（防委托链无限叠加）。 */
+const DELEGATION_CHAIN_MAX_JUMPS = 4;
+/** 委托交换领域错误（带稳定原因码，REST 面据此映射 HTTP 状态与 extra.reason）。 */
+export class DelegationError extends Error {
+    code;
+    constructor(code, message) {
+        super(message);
+        this.code = code;
+    }
+}
+/** 登录失败锁定策略（评审 S3）：窗口内连续失败达阈值即锁定，时长逐次升级。 */
+const LOGIN_MAX_FAILS = 5;
+const LOGIN_WINDOW_MS = 15 * 60_000;
+const LOGIN_BASE_LOCK_MS = 15 * 60_000;
+const LOGIN_MAX_LOCK_MS = 24 * 3600_000;
+export class AuthnService extends Service {
+    static provide = 'authn';
+    signingSecret;
+    /** 已退役但仍在宽限期内的签名密钥（验签兼容旧令牌）。 */
+    retiredSecrets = [];
+    refreshIndex = new Map();
+    /** 授权页预检结果缓存（key=provider|configId|redirectUri；2 分钟）：登录页每次点击不再多打一次 IdP。 */
+    authorizeProbeCache = new Map();
+    cleanupTimer;
+    /** 委托授权事实钩子（宿主注入；缺席=委托交换一律拒绝，fail-closed）。 */
+    delegationGuard;
+    constructor(ctx) {
+        super(ctx, 'authn');
+        // 认证数据用 durable 集合：吊销/锁定即时落盘（fsync），返回 200 后被杀不丢失
+        this.ctx.opsStorage.collection('authn:tokens', { durability: 'durable' });
+        this.ctx.opsStorage.collection('authn:loginAttempts', { durability: 'durable' });
+        this.ctx.opsStorage.collection('authn:principals', { durability: 'durable' });
+        this.signingSecret = this.loadOrCreateSecret();
+        this.loadRetiredSecrets();
+        // refresh 哈希索引：替代全表扫描（评审 M2）
+        for (const token of this.tokens().all()) {
+            if (token.kind === 'refresh' && token.refreshHash)
+                this.refreshIndex.set(token.refreshHash, token.id);
+        }
+        this.tokens().onChange((change) => {
+            const hash = change.record.refreshHash;
+            if (!hash)
+                return;
+            if (change.kind === 'remove')
+                this.refreshIndex.delete(hash);
+            else
+                this.refreshIndex.set(hash, change.record.id);
+        });
+        // 过期令牌清理（评审 M2 / 测试 DEF-03：撤销/过期记录不无限增长，小时级巡检控制内存与存储膨胀）：
+        // 启动即清 + 每小时巡检
+        this.cleanupExpiredTokens();
+        this.cleanupTimer = setInterval(() => this.cleanupExpiredTokens(), 3600_000);
+        this.cleanupTimer.unref?.(); // OPT-P3-02：嵌入/测试形态允许进程自然退出
+        ctx.effect(() => () => {
+            if (this.cleanupTimer)
+                clearInterval(this.cleanupTimer);
+        });
+        // 事件联动：账号冻结 → 吊销全部令牌；Agent 下线 → 吊销机器凭证
+        ctx.platformBus.on(PlatformEvents.UserFrozen, (payload) => {
+            const { userId, reason } = payload;
+            // 委托令牌联动（MCP 治理契约 §3）：sub=该用户的全部委托令牌即时失效
+            // （先于主体清扫执行以获得专属 reason；reason 机器可检索，便于审计区分链路）
+            for (const token of this.tokens().find((item) => item.delegatedUserId === userId && !item.revokedAt)) {
+                this.revokeToken(token.jti, 'user-frozen-delegation');
+            }
+            const principal = this.humanPrincipal(userId);
+            if (principal)
+                this.revokePrincipalTokens(principal.id, t('账号冻结联动：{reason}', { reason }));
+        });
+        // 口令重置联动（安全审查 P1-08，2026-10-31）：重置后既有 access/refresh 全部吊销——
+        // 旧 refresh 不得再换新令牌；sub=该用户的委托令牌同批失效。可审计（吊销原因机器可检索）。
+        ctx.platformBus.on(PlatformEvents.UserPasswordReset, (payload) => {
+            const { userId } = payload;
+            for (const token of this.tokens().find((item) => item.delegatedUserId === userId && !item.revokedAt)) {
+                this.revokeToken(token.jti, 'password-reset-delegation');
+            }
+            const principal = this.humanPrincipal(userId);
+            if (principal)
+                this.revokePrincipalTokens(principal.id, t('口令重置联动：既有会话全部失效，请重新登录'));
+        });
+        ctx.platformBus.on(PlatformEvents.AgentOfflined, (payload) => {
+            const { id } = payload;
+            for (const principal of this.principals().find((item) => item.refType === 'agent' && item.refId === id)) {
+                this.disablePrincipal(principal.id, t('Agent 下线联动'));
+            }
+        });
+        ctx.platformBus.on(PlatformEvents.AppOfflined, (payload) => {
+            const { id } = payload;
+            for (const principal of this.principals().find((item) => item.refType === 'app' && item.refId === id)) {
+                this.disablePrincipal(principal.id, t('应用下线联动'));
+            }
+        });
+    }
+    principals() {
+        return this.ctx.opsStorage.collection('authn:principals');
+    }
+    /** OAuth state（防 CSRF，一次性消费，10 分钟有效）。 */
+    oauthStates() {
+        return this.ctx.opsStorage.collection('authn:oauthStates');
+    }
+    /** 三方登录未命中时的待绑定票据（5 分钟有效，一次性）。 */
+    ssoTickets() {
+        return this.ctx.opsStorage.collection('authn:ssoTickets');
+    }
+    // -- 会话令牌对（access + refresh 轮转链） --------------------------------
+    /** 签发会话令牌对：access（30min）+ refresh（7d，仅存哈希，单次轮转）。 */
+    issueSessionPair(principalId, options) {
+        const sid = options.sid ?? newId('sid');
+        const chainId = options.chainId ?? newId('chn');
+        const access = this.issueToken(principalId, {
+            kind: 'access',
+            ttlHours: ACCESS_TTL_MS / 3600_000,
+            issuedBy: options.issuedBy,
+            sid,
+            chainId,
+        });
+        const refreshRaw = 'dstr_' + randomUUID().replace(/-/g, '') + randomUUID().replace(/-/g, '');
+        const refreshJti = randomUUID();
+        this.tokens().insert({
+            id: refreshJti,
+            jti: refreshJti,
+            principalId,
+            kind: 'refresh',
+            scopes: [],
+            actChain: [],
+            issuedAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + REFRESH_TTL_MS).toISOString(),
+            issuedBy: options.issuedBy,
+            sid,
+            chainId,
+            refreshHash: sha256Hex(refreshRaw),
+        });
+        return { token: access.token, refreshToken: refreshRaw, access: access.record, sid };
+    }
+    /**
+     * 刷新会话：校验 refresh 哈希 → 重放检测（已轮转的 refresh 再现 → 吊销整链）。
+     * 宽限契约（H3/T-08）：轮转后 REFRESH_GRACE_MS 内旧 token 再现不判重放，签发同链兄弟对
+     * （各标签此后各持独立令牌、后续轮转互不影响）；窗口外再现仍整链吊销。响应形状不变
+     * （{token, refreshToken, sid}），消费方无需改动即获得多标签自愈。
+     */
+    refreshSession(refreshToken) {
+        const hash = sha256Hex(refreshToken);
+        const recordId = this.refreshIndex.get(hash);
+        const record = recordId ? this.tokens().get(recordId) : undefined;
+        if (!record || record.kind !== 'refresh')
+            throw new Error(t('refresh token 无效'));
+        if (record.revokedAt)
+            throw new Error(t('refresh token 已吊销：{reason}', { reason: record.revokedReason ?? '' }));
+        if (new Date(record.expiresAt).getTime() < Date.now())
+            throw new Error(t('refresh token 已过期，请重新登录'));
+        if (record.rotatedAt) {
+            const rotatedAtMs = new Date(record.rotatedAt).getTime();
+            const withinGrace = Date.now() - rotatedAtMs <= REFRESH_GRACE_MS;
+            const redemptions = record.graceRedemptions ?? 0;
+            if (withinGrace) {
+                if (redemptions < REFRESH_GRACE_MAX_REDEMPTIONS) {
+                    this.tokens().update(record.id, { graceRedemptions: redemptions + 1 });
+                    return this.issueSessionPair(record.principalId, {
+                        sid: record.sid,
+                        chainId: record.chainId,
+                        issuedBy: 'refresh-grace',
+                    });
+                }
+                // 窗口内超限：仅拒绝该次请求（bounded minting 兜底），不牵连整链——多标签风暴的第
+                // N+1 个标签退化为重新登录，已签发的兄弟对不受影响。
+                throw new Error(t('refresh token 宽限兑换已达上限（{n} 次），请重新登录', { n: REFRESH_GRACE_MAX_REDEMPTIONS }));
+            }
+            this.revokeChain(record.chainId ?? '', t('refresh token 重放检测（原轮转于 {at}）', { at: record.rotatedAt }));
+            throw new Error(t('检测到 refresh token 重放：该会话整链已吊销，请重新登录'));
+        }
+        this.tokens().update(record.id, { rotatedAt: new Date().toISOString() });
+        return this.issueSessionPair(record.principalId, {
+            sid: record.sid,
+            chainId: record.chainId,
+            issuedBy: 'refresh-rotation',
+        });
+    }
+    /** 按链吊销全部令牌。 */
+    revokeChain(chainId, reason) {
+        let count = 0;
+        for (const token of this.tokens().find((item) => item.chainId === chainId && !item.revokedAt)) {
+            this.revokeToken(token.jti, reason);
+            count++;
+        }
+        return count;
+    }
+    /** 按会话吊销（登出/封禁/改密即时生效）。 */
+    revokeSession(sid, reason) {
+        let count = 0;
+        for (const token of this.tokens().find((item) => item.sid === sid && !item.revokedAt)) {
+            this.revokeToken(token.jti, reason);
+            count++;
+        }
+        return count;
+    }
+    // -- 三方登录（IdentityProviderAdapter 链路，融合 auth-identity docs/03/04）--
+    /**
+     * 发起三方授权：生成一次性 state，返回授权地址。
+     * 钉钉等真实 IdP 要求 redirect_uri 为绝对 URL，origin 由调用方从请求头推导后传入；
+     * 缺省时回落相对路径（仅本地/mock 链路可用）。
+     * options.purpose='bind' 时用于「已登录账号扫码绑定三方身份」：state 锁定目标 userId，
+     * 回调由 GET /api/auth/sso/callback 承接（与登录用途隔离，见 completeSso）。
+     * options.configId 指定多主体连接器实例：按其适配器发起授权并记入 state，回调按实例解析。
+     * options.promptConsent=true 时强制 IdP 弹授权确认页（刷新老用户授权快照，见 providers.ts）。
+     */
+    async beginSso(provider, scene, origin, options = {}) {
+        // 多主体：指定 configId 时按配置实例取适配器并校验平台类型一致，否则取该 provider 第一个（旧行为）
+        const adapter = options.configId !== undefined
+            ? this.ctx.iam.getAuthProviderByConfig(options.configId)
+            : this.ctx.iam.getAuthProvider(provider);
+        if (options.configId !== undefined && adapter.type !== provider) {
+            throw new Error(t('连接器实例（{configId}）平台类型 {type} 与请求 provider {provider} 不一致', { configId: options.configId, type: adapter.type, provider }));
+        }
+        const state = randomUUID().replace(/-/g, '');
+        this.oauthStates().insert({
+            id: state,
+            createdAt: new Date().toISOString(),
+            provider,
+            ...(options.configId !== undefined ? { configId: options.configId } : {}),
+            scene,
+            purpose: options.purpose ?? 'login',
+            ...(options.userId !== undefined ? { userId: options.userId } : {}),
+        });
+        // redirect_uri 优先用连接器配置里的 callbackUrl（须与钉钉后台「安全设置」白名单逐字一致）；
+        // 未配置时回落 origin 推导的 /api/auth/sso/callback。
+        const configured = (options.configId !== undefined
+            ? this.ctx.iam.connectorConfigById(options.configId)?.callbackUrl
+            : this.ctx.iam.connectorConfig(provider)?.callbackUrl)?.trim();
+        const redirectUri = configured || (origin ? `${origin.replace(/\/+$/, '')}/api/auth/sso/callback` : '/api/auth/sso/callback');
+        const authorizeUrl = await adapter.buildAuthorizeUrl(scene, state, redirectUri, { promptConsent: options.promptConsent ?? false });
+        // 应用级拒绝预检（钉钉 900103「应用不存在」）：与其把用户整页送到一张只能关掉的错误页，
+        // 不如在登录页给出「去钉钉开发者后台开哪一项」的指引。预检失败不阻断（网络异常按放行处理）。
+        let blocked;
+        if (authorizeUrl && adapter.probeAuthorize) {
+            const cacheKey = `${provider}|${options.configId ?? ''}|${redirectUri}`;
+            const cached = this.authorizeProbeCache.get(cacheKey);
+            const probe = cached && Date.now() - cached.at < 120_000
+                ? cached
+                : { at: Date.now(), ...(await adapter.probeAuthorize(redirectUri).catch(() => ({ ok: true }))) };
+            this.authorizeProbeCache.set(cacheKey, probe);
+            if (!probe.ok)
+                blocked = { code: probe.code ?? 'AUTHORIZE_BLOCKED', message: probe.message ?? '' };
+        }
+        return { authorizeUrl, state, ...(blocked ? { blocked } : {}) };
+    }
+    /**
+     * 完成三方登录：state 一次性消费 → Adapter 链（exchangeCode/getUserInfo/normalizeProfile）
+     * → 命中身份链接直接登录；未命中签发待绑定票据（绑定已有账号 / 注册新账号两分支）。
+     */
+    async completeSso(provider, code, state) {
+        const stateRecord = this.oauthStates().get(state);
+        if (!stateRecord)
+            throw new Error(t('state 无效（未发起授权或已消费）'));
+        if (stateRecord.consumedAt)
+            throw new Error(t('state 已被使用（防重放）'));
+        if (stateRecord.purpose === 'bind')
+            throw new Error(t('state 用途为账号绑定，不能用于登录'));
+        if (Date.now() - new Date(stateRecord.createdAt).getTime() > 10 * 60_000)
+            throw new Error(t('state 已过期'));
+        this.oauthStates().update(state, { consumedAt: new Date().toISOString() });
+        // 多主体：以 state 记录为准（provider 参数仅兼容旧调用）；configId 命中时按配置实例取适配器
+        const ssoProvider = stateRecord.provider;
+        const adapter = stateRecord.configId
+            ? this.ctx.iam.getAuthProviderByConfig(stateRecord.configId)
+            : this.ctx.iam.getAuthProvider(ssoProvider);
+        const tokenSet = await adapter.exchangeCode(code); // code 一次性，重放抛 ProviderAuthError
+        const raw = await adapter.getUserInfo(tokenSet);
+        const profile = adapter.normalizeProfile(raw);
+        const link = this.ctx.iam.findLinkByProfile(ssoProvider, profile.providerUserId, profile.corpId);
+        if (link) {
+            const user = this.ctx.iam.users().get(link.userId);
+            if (!user)
+                throw new Error(t('身份链接指向的账号不存在'));
+            if (user.status !== 'active')
+                throw new Error(t('账号状态异常，无法登录'));
+            const principal = this.ensureHumanPrincipal(user.id, user.displayName);
+            const session = this.issueSessionPair(principal.id, { issuedBy: 'sso:' + ssoProvider });
+            this.ctx.iam.markLogin(user.id);
+            this.ctx.platformBus.emit(PlatformEvents.TokenIssued, { jti: session.access.jti, principalId: principal.id, kind: 'access' });
+            return { kind: 'hit', session, userId: user.id };
+        }
+        const ticket = newId('tkt');
+        this.ssoTickets().insert({
+            id: ticket,
+            provider: ssoProvider,
+            profile: {
+                providerUserId: profile.providerUserId,
+                corpId: profile.corpId,
+                name: profile.name,
+                ...(profile.email !== undefined ? { email: profile.email } : {}),
+            },
+            createdAt: new Date().toISOString(),
+            expiresAt: new Date(Date.now() + 5 * 60_000).toISOString(),
+        });
+        return { kind: 'pending', pendingTicket: ticket, profileName: profile.name };
+    }
+    /** 读取 state 记录的用途（回调路由分发用；不消费）。 */
+    peekOAuthState(state) {
+        const record = this.oauthStates().get(state);
+        if (!record)
+            throw new Error(t('state 无效（未发起授权或已消费）'));
+        return {
+            provider: record.provider,
+            purpose: record.purpose ?? 'login',
+            ...(record.userId !== undefined ? { userId: record.userId } : {}),
+            ...(record.configId !== undefined ? { configId: record.configId } : {}),
+        };
+    }
+    /**
+     * 完成扫码绑定（purpose=bind）：state 一次性消费 → Adapter 链换 unionId
+     * → 绑定到 state 锁定的平台账号。全程无需手工输入任何三方 ID。
+     * 「一人一号」由 identityLinks 引擎级唯一约束兜底。
+     */
+    async completeSsoBind(code, state) {
+        const stateRecord = this.oauthStates().get(state);
+        if (!stateRecord)
+            throw new Error(t('state 无效（未发起授权或已消费）'));
+        if (stateRecord.consumedAt)
+            throw new Error(t('state 已被使用（防重放）'));
+        if ((stateRecord.purpose ?? 'login') !== 'bind')
+            throw new Error(t('state 用途不是账号绑定'));
+        if (!stateRecord.userId)
+            throw new Error(t('绑定目标账号缺失，请重新发起绑定'));
+        if (Date.now() - new Date(stateRecord.createdAt).getTime() > 10 * 60_000)
+            throw new Error(t('state 已过期'));
+        this.oauthStates().update(state, { consumedAt: new Date().toISOString() });
+        // 多主体：state 携带 configId 时按配置实例取适配器，否则取该 provider 第一个（旧行为）
+        const adapter = stateRecord.configId
+            ? this.ctx.iam.getAuthProviderByConfig(stateRecord.configId)
+            : this.ctx.iam.getAuthProvider(stateRecord.provider);
+        const tokenSet = await adapter.exchangeCode(code); // code 一次性，重放抛 ProviderAuthError
+        const raw = await adapter.getUserInfo(tokenSet);
+        const profile = adapter.normalizeProfile(raw);
+        const user = this.ctx.iam.users().get(stateRecord.userId);
+        if (!user)
+            throw new Error(t('绑定目标账号不存在'));
+        if (user.status === 'deactivated')
+            throw new Error(t('绑定目标账号已注销'));
+        const existing = this.ctx.iam.findLinkByProfile(stateRecord.provider, profile.providerUserId, profile.corpId);
+        if (existing && existing.userId !== user.id) {
+            throw new Error(t('该钉钉身份已绑定其他平台账号（一人一号）'));
+        }
+        if (user.bindings.some((item) => item.provider === stateRecord.provider) && !existing) {
+            throw new Error(t('该账号已绑定钉钉身份，请先解绑再重新绑定'));
+        }
+        if (!existing) {
+            this.ctx.iam.linkIdentity(user.id, {
+                provider: stateRecord.provider,
+                providerUserId: profile.providerUserId,
+                corpId: profile.corpId,
+                displayName: profile.name,
+            }, 'sso-bind-oauth');
+        }
+        return { userId: user.id, provider: stateRecord.provider, displayName: profile.name, providerUserId: profile.providerUserId };
+    }
+    /** 待绑定票据 → 绑定已有平台账号（校验密码）→ 建立身份链接并登录。 */
+    ssoBindExisting(pendingTicket, username, password) {
+        const ticket = this.peekTicket(pendingTicket);
+        const throttleKey = `sso-bind:${username}`;
+        this.assertNotLocked(throttleKey);
+        let user;
+        try {
+            user = this.ctx.iam.verifyPassword(username, password);
+        }
+        catch (error) {
+            this.recordLoginFailure(throttleKey);
+            throw error;
+        }
+        this.recordLoginSuccess(throttleKey);
+        this.ctx.iam.linkIdentity(user.id, {
+            provider: ticket.provider,
+            providerUserId: ticket.profile['providerUserId'] ?? '',
+            corpId: ticket.profile['corpId'] ?? '',
+            displayName: ticket.profile['name'] ?? '',
+        }, 'sso-bind:' + username);
+        this.consumeTicket(pendingTicket);
+        const principal = this.ensureHumanPrincipal(user.id, user.displayName);
+        const session = this.issueSessionPair(principal.id, { issuedBy: 'sso-bind:' + ticket.provider });
+        this.ctx.iam.markLogin(user.id);
+        return { session, userId: user.id };
+    }
+    /** 待绑定票据 → 注册新账号（默认落入首个组织）→ 建立身份链接并登录。 */
+    ssoRegister(pendingTicket) {
+        const ticket = this.consumeTicket(pendingTicket);
+        void ticket;
+        const defaultOrg = this.ctx.iam.orgs().all()[0];
+        if (!defaultOrg)
+            throw new Error(t('平台尚未初始化组织，无法注册'));
+        const username = ticket.provider + '_' + (ticket.profile['providerUserId'] ?? '');
+        const { user } = this.ctx.iam.createUser({
+            username,
+            displayName: ticket.profile['name'] ?? username,
+            orgId: defaultOrg.id,
+            email: ticket.profile['email'],
+        }, SYSTEM_ACTOR);
+        this.ctx.iam.activateUser(user.id, SYSTEM_ACTOR);
+        this.ctx.iam.linkIdentity(user.id, {
+            provider: ticket.provider,
+            providerUserId: ticket.profile['providerUserId'] ?? '',
+            corpId: ticket.profile['corpId'] ?? '',
+            displayName: ticket.profile['name'] ?? '',
+        }, 'sso-register');
+        const principal = this.ensureHumanPrincipal(user.id, user.displayName);
+        const session = this.issueSessionPair(principal.id, { issuedBy: 'sso-register:' + ticket.provider });
+        this.ctx.iam.markLogin(user.id);
+        return { session, userId: user.id };
+    }
+    /** 读取票据（不消费）。 */
+    peekTicket(pendingTicket) {
+        const ticket = this.ssoTickets().get(pendingTicket);
+        if (!ticket)
+            throw new Error(t('待绑定票据无效'));
+        if (ticket.usedAt)
+            throw new Error(t('票据已被使用'));
+        if (new Date(ticket.expiresAt).getTime() < Date.now())
+            throw new Error(t('票据已过期，请重新发起授权'));
+        return { provider: ticket.provider, profile: ticket.profile };
+    }
+    consumeTicket(pendingTicket) {
+        const ticket = this.ssoTickets().get(pendingTicket);
+        if (!ticket)
+            throw new Error(t('待绑定票据无效'));
+        if (ticket.usedAt)
+            throw new Error(t('票据已被使用'));
+        if (new Date(ticket.expiresAt).getTime() < Date.now())
+            throw new Error(t('票据已过期，请重新发起授权'));
+        this.ssoTickets().update(pendingTicket, { usedAt: new Date().toISOString() });
+        return { provider: ticket.provider, profile: ticket.profile };
+    }
+    tokens() {
+        return this.ctx.opsStorage.collection('authn:tokens');
+    }
+    loadOrCreateSecret() {
+        const file = join(this.ctx.opsStorage.dataDirPath, 'authn-signing-secret');
+        try {
+            if (existsSync(file))
+                return readFileSync(file, 'utf8').trim();
+            mkdirSync(this.ctx.opsStorage.dataDirPath, { recursive: true });
+            const secret = generateSecret('sign');
+            writeFileSync(file, secret, { encoding: 'utf8', mode: 0o600 });
+            return secret;
+        }
+        catch (error) {
+            // 降级为进程内密钥必须显式告警（重启即令牌全部失效，不可静默）
+            console.error('[authn] 签名密钥读取/落盘失败，降级为进程内密钥（重启后所有令牌失效）', error);
+            return generateSecret('sign');
+        }
+    }
+    loadRetiredSecrets() {
+        try {
+            const file = join(this.ctx.opsStorage.dataDirPath, 'authn-signing-secret-history.json');
+            if (!existsSync(file))
+                return;
+            const stored = JSON.parse(readFileSync(file, 'utf8'));
+            const cutoff = Date.now() - SECRET_GRACE_MS;
+            this.retiredSecrets = stored.filter((item) => item.retiredAt > cutoff);
+        }
+        catch { /* 历史文件缺失/损坏：视为无宽限密钥 */ }
+    }
+    saveRetiredSecrets() {
+        try {
+            const file = join(this.ctx.opsStorage.dataDirPath, 'authn-signing-secret-history.json');
+            writeFileSync(file, JSON.stringify(this.retiredSecrets, null, 2), 'utf8');
+        }
+        catch (error) {
+            console.error('[authn] 退役密钥历史落盘失败（仅影响轮换宽限）', error);
+        }
+    }
+    /**
+     * 轮换签名密钥（评审 S2 修复）：旧密钥进入宽限期（默认 24h）而非立即作废——
+     * 宽限期内旧令牌仍可通过验签（在途请求不掉线），宽限期后自然失效；
+     * 会话可随时用 refresh token 换取新密钥签发的访问令牌，全局无感轮换。
+     */
+    rotateSigningSecret() {
+        this.retiredSecrets = [
+            ...this.retiredSecrets.filter((item) => Date.now() - item.retiredAt < SECRET_GRACE_MS),
+            { secret: this.signingSecret, retiredAt: Date.now() },
+        ];
+        this.signingSecret = generateSecret('sign');
+        const file = join(this.ctx.opsStorage.dataDirPath, 'authn-signing-secret');
+        writeFileSync(file, this.signingSecret, 'utf8');
+        this.saveRetiredSecrets();
+        return { graceMs: SECRET_GRACE_MS };
+    }
+    /** 校验签名：先当前密钥，再宽限期内的退役密钥（轮换在途兼容）。 */
+    signatureMatches(body, signature) {
+        const candidates = [this.signingSecret, ...this.retiredSecrets.filter((item) => Date.now() - item.retiredAt < SECRET_GRACE_MS).map((item) => item.secret)];
+        return candidates.some((secret) => createHmac('sha256', secret).update(body).digest('base64url') === signature);
+    }
+    /** 清理过期/吊销令牌（评审 M2）：过期 7 天后物理删除（保留一个 refresh 周期用于重放取证），撤销状态不再无限累积。 */
+    cleanupExpiredTokens() {
+        const cutoff = Date.now() - 7 * 24 * 3600_000;
+        let removed = 0;
+        for (const token of this.tokens().all()) {
+            if (new Date(token.expiresAt).getTime() < cutoff) {
+                if (this.tokens().remove(token.id))
+                    removed++;
+            }
+        }
+        return removed;
+    }
+    // -- Principal ----------------------------------------------------------
+    humanPrincipal(userId) {
+        return this.principals().findOne((item) => item.type === 'human' && item.refId === userId);
+    }
+    ensureHumanPrincipal(userId, name) {
+        const existing = this.humanPrincipal(userId);
+        if (existing)
+            return existing;
+        return this.principals().insert({
+            id: newId('pri'),
+            type: 'human',
+            refType: 'user',
+            refId: userId,
+            name,
+            status: 'active',
+            scopes: [],
+        });
+    }
+    /** 创建机器身份凭证（Client Credentials）。secret 仅返回一次；授权 = 机器角色（roleIds，实时同步）+ 附加权限点（scopes，须命中权限目录）。 */
+    createMachineCredential(input) {
+        this.assertMachineScopes(input.scopes);
+        this.assertMachineRoles(input.roleIds ?? []);
+        if ((input.roleIds ?? []).length === 0 && input.scopes.length === 0)
+            throw new Error(t('授权不能为空：至少选择机器角色或附加权限点'));
+        const clientId = `mc-${newId('id').slice(3)}`;
+        const clientSecret = generateSecret('cs');
+        const principal = this.principals().insert({
+            id: newId('pri'),
+            type: 'machine',
+            ...(input.refType !== undefined ? { refType: input.refType } : {}),
+            ...(input.refId !== undefined ? { refId: input.refId } : {}),
+            name: input.name,
+            status: 'active',
+            clientId,
+            clientSecretHash: sha256Hex(clientSecret),
+            ...((input.roleIds ?? []).length > 0 ? { roleIds: input.roleIds } : {}),
+            scopes: input.scopes,
+        });
+        return { principal, clientId, clientSecret };
+    }
+    disablePrincipal(id, reason) {
+        const principal = this.principals().get(id);
+        if (!principal)
+            throw new Error(t('身份不存在：{id}', { id }));
+        this.revokePrincipalTokens(id, reason);
+        return this.principals().update(id, { status: 'disabled' });
+    }
+    /** 校验机器身份附加权限点：恰为 ['*'] 或全部命中权限目录（防拼错，如 usage.wrtie）；可空（授权可全部来自机器角色）。
+     *  W3-T5（契约 §12）增量：接受资源限定 MCP scope 形态——mcp.service:<slug>.invoke / mcp.tool:<slug>:<tool>.invoke，
+     *  校验前缀形态 + （端口已接线时）slug 对应服务存在；其余规则（权限目录命中/'*' 唯一）不变。 */
+    assertMachineScopes(scopes) {
+        if (scopes.length === 0)
+            return;
+        if (scopes.includes('*')) {
+            if (scopes.length !== 1)
+                throw new Error(t("'*' 不可与其他权限点混用"));
+            return;
+        }
+        const catalog = new Set(PermissionCatalog.map((item) => item.point));
+        const invalid = scopes.filter((scope) => !catalog.has(scope) && !this.validResourceScopedMcpScope(scope));
+        if (invalid.length > 0)
+            throw new Error(t('非法权限点：{points}（须为权限目录中的点、资源限定 mcp.service:/mcp.tool: 形态，或仅 \'*\'）', { points: invalid.join('、') }));
+    }
+    /** 资源限定 MCP scope 存在性端口（W3-T5）：宿主（console 装配处）可注入 slug 存在性回调；未接线=仅形态校验（可选端口口径）。 */
+    mcpServiceExists;
+    /** 注册资源限定 scope 的服务存在性回调（slug → 是否存在）；传 undefined 恢复仅形态校验。 */
+    setMcpServiceExistsCheck(fn) {
+        this.mcpServiceExists = fn;
+    }
+    /** 资源限定 MCP scope 形态校验（契约 §12）：mcp.service:<slug>.invoke / mcp.tool:<slug>:<tool>.invoke；slug 存在性端口已接线时强校验。 */
+    validResourceScopedMcpScope(scope) {
+        const service = /^mcp\.service:([^:\s]+)\.invoke$/.exec(scope);
+        if (service)
+            return this.mcpServiceExists ? this.mcpServiceExists(service[1]) : true;
+        const tool = /^mcp\.tool:([^:\s]+):([^:\s]+)\.invoke$/.exec(scope);
+        if (tool)
+            return this.mcpServiceExists ? this.mcpServiceExists(tool[1]) : true;
+        return false;
+    }
+    /** 校验机器角色引用：角色必须真实存在（共用 iam:roles 存储）。 */
+    assertMachineRoles(roleIds) {
+        for (const roleId of roleIds) {
+            if (!this.ctx.iam.roles().get(roleId))
+                throw new Error(t('机器角色不存在：{id}', { id: roleId }));
+        }
+    }
+    /** 机器主体生效权限 = 角色权限（通配符展开，实时同步）∪ 附加直接权限点。 */
+    resolveMachineScopes(principal) {
+        const fromRoles = this.ctx.iam.resolveRolePermissions(principal.roleIds ?? []);
+        if (fromRoles.includes('*') || principal.scopes.includes('*'))
+            return ['*'];
+        const merged = new Set([...fromRoles, ...principal.scopes]);
+        return [...merged];
+    }
+    /** 调整机器身份授权（机器角色 / 附加权限点）；联动吊销全部存量令牌（收权即时生效，下次换牌按新范围签发）。 */
+    updateMachineScopes(id, patch) {
+        const principal = this.principals().get(id);
+        if (!principal)
+            throw new Error(t('身份不存在：{id}', { id }));
+        if (principal.type !== 'machine')
+            throw new Error(t('仅机器身份支持调整权限范围'));
+        const roleIds = patch.roleIds ?? principal.roleIds ?? [];
+        const scopes = patch.scopes ?? principal.scopes;
+        this.assertMachineScopes(scopes);
+        this.assertMachineRoles(roleIds);
+        if (roleIds.length === 0 && scopes.length === 0)
+            throw new Error(t('授权不能为空：至少保留机器角色或附加权限点'));
+        const updated = this.principals().update(id, {
+            ...(patch.roleIds !== undefined ? { roleIds } : {}),
+            ...(patch.scopes !== undefined ? { scopes } : {}),
+        });
+        this.revokePrincipalTokens(id, t('权限范围调整联动'));
+        return updated;
+    }
+    /** 轮换机器凭证密钥：clientId 不变，旧 secret 立即失效，存量令牌全部吊销；新 secret 仅此一次返回。 */
+    rotateMachineCredential(id) {
+        const principal = this.principals().get(id);
+        if (!principal)
+            throw new Error(t('身份不存在：{id}', { id }));
+        if (principal.type !== 'machine' || !principal.clientId)
+            throw new Error(t('仅机器凭证（clientId/clientSecret）支持轮换'));
+        const clientSecret = generateSecret('cs');
+        const updated = this.principals().update(id, { clientSecretHash: sha256Hex(clientSecret) });
+        this.revokePrincipalTokens(id, t('凭证轮换联动'));
+        return { principal: updated, clientSecret };
+    }
+    enablePrincipal(id) {
+        return this.principals().update(id, { status: 'active' });
+    }
+    // -- 登录 ---------------------------------------------------------------
+    /** 登录尝试计数集合（durable：重启不清零）。 */
+    loginAttempts() {
+        const collection = this.ctx.opsStorage.collection('authn:loginAttempts');
+        collection.uniqueOn('login_attempt_key', (item) => item.key);
+        return collection;
+    }
+    /** 锁定校验：命中锁定窗口直接拒绝（评审 S3：暴力破解面收敛；OIDC 授权/换牌端点复用）。 */
+    assertNotLocked(key) {
+        const record = this.loginAttempts().findOne((item) => item.key === key);
+        if (!record?.lockedUntil)
+            return;
+        const remainMs = new Date(record.lockedUntil).getTime() - Date.now();
+        if (remainMs > 0) {
+            const minutes = Math.ceil(remainMs / 60_000);
+            throw new Error(t('失败次数过多已锁定：请约 {minutes} 分钟后重试（或联系管理员重置）', { minutes }));
+        }
+    }
+    recordLoginFailure(key) {
+        const collection = this.loginAttempts();
+        const now = Date.now();
+        const existing = collection.findOne((item) => item.key === key);
+        if (!existing) {
+            collection.insert({ id: newId('lga'), key, fails: 1, windowStart: new Date().toISOString(), lockCount: 0 });
+            return;
+        }
+        // 窗口滑出后重新计数
+        const inWindow = now - new Date(existing.windowStart).getTime() < LOGIN_WINDOW_MS;
+        const fails = inWindow ? existing.fails + 1 : 1;
+        const patch = {
+            fails,
+            ...(inWindow ? {} : { windowStart: new Date().toISOString() }),
+        };
+        if (fails >= LOGIN_MAX_FAILS) {
+            const lockCount = existing.lockCount + 1;
+            const lockMs = Math.min(LOGIN_BASE_LOCK_MS * 2 ** (lockCount - 1), LOGIN_MAX_LOCK_MS);
+            patch.lockCount = lockCount;
+            patch.lockedUntil = new Date(now + lockMs).toISOString();
+            patch.fails = 0;
+            this.ctx.platformBus.emit(PlatformEvents.AlertFired, {
+                id: newId('alt'), severity: 'warning', title: t('登录失败锁定触发'),
+                message: t('主体 {key} 在 {window} 分钟内连续失败 {maxFails} 次，锁定 {lockMinutes} 分钟（暴力破解防护）', { key, window: LOGIN_WINDOW_MS / 60_000, maxFails: LOGIN_MAX_FAILS, lockMinutes: Math.round(lockMs / 60_000) }),
+                resourceType: 'authn', resourceId: key,
+            });
+        }
+        collection.update(existing.id, patch);
+    }
+    recordLoginSuccess(key) {
+        const collection = this.loginAttempts();
+        const existing = collection.findOne((item) => item.key === key);
+        if (existing)
+            collection.remove(existing.id);
+    }
+    login(username, password) {
+        const throttleKey = `login:${username}`;
+        this.assertNotLocked(throttleKey);
+        let user;
+        try {
+            user = this.ctx.iam.verifyPassword(username, password);
+        }
+        catch (error) {
+            this.recordLoginFailure(throttleKey);
+            throw error;
+        }
+        this.recordLoginSuccess(throttleKey);
+        const principal = this.ensureHumanPrincipal(user.id, user.displayName);
+        const session = this.issueSessionPair(principal.id, { issuedBy: `password:${username}` });
+        this.ctx.iam.markLogin(user.id);
+        this.ctx.platformBus.emit(PlatformEvents.TokenIssued, { jti: session.access.jti, principalId: principal.id, kind: 'access' });
+        return { token: session.token, refreshToken: session.refreshToken, sid: session.sid, record: session.access, principal, userId: user.id };
+    }
+    clientCredentialsLogin(clientId, clientSecret) {
+        const throttleKey = `cc:${clientId}`;
+        this.assertNotLocked(throttleKey);
+        const principal = this.principals().findOne((item) => item.clientId === clientId);
+        if (!principal || principal.clientSecretHash !== sha256Hex(clientSecret)) {
+            this.recordLoginFailure(throttleKey);
+            throw new Error(t('client_id 或 client_secret 错误'));
+        }
+        this.recordLoginSuccess(throttleKey);
+        if (principal.status !== 'active')
+            throw new Error(t('机器身份已禁用'));
+        const { token, record } = this.issueToken(principal.id, {
+            kind: 'machine',
+            ttlHours: 2,
+            scopes: this.resolveMachineScopes(principal),
+            issuedBy: 'client_credentials',
+        });
+        this.ctx.platformBus.emit(PlatformEvents.TokenIssued, { jti: record.jti, principalId: principal.id, kind: 'machine' });
+        return { token, record, principal };
+    }
+    // -- 令牌 ---------------------------------------------------------------
+    issueToken(principalId, options) {
+        const principal = this.principals().get(principalId);
+        if (!principal)
+            throw new Error(t('身份不存在：{id}', { id: principalId }));
+        if (principal.status !== 'active')
+            throw new Error(t('身份已禁用，无法签发令牌'));
+        // 插件受众收敛面（v1.2 第 1 步）：aud 为 plugin:<id> 时，scope 必须全部落在该插件命名空间内
+        if (options.audience?.startsWith('plugin:')) {
+            const namespace = `${options.audience}:`;
+            const offender = (options.scopes ?? []).find((scope) => scope !== '*' && !scope.startsWith(namespace));
+            if (offender !== undefined) {
+                throw new Error(t('插件令牌 scope 越界：{scope} 不在命名空间 {namespace} 内', { scope: offender, namespace }));
+            }
+        }
+        const jti = randomUUID();
+        const issuedAt = new Date();
+        const expiresAt = new Date(issuedAt.getTime() + (options.ttlHours ?? 2) * 3600_000);
+        const payload = {
+            iss: 'dsh-ops-authn',
+            sub: principal.id,
+            typ: options.kind,
+            jti,
+            iat: Math.floor(issuedAt.getTime() / 1000),
+            exp: Math.floor(expiresAt.getTime() / 1000),
+            scope: options.scopes ?? [],
+            act: options.actChain ?? [],
+            ...(options.audience !== undefined ? { aud: options.audience } : {}),
+            ...(options.sid !== undefined ? { sid: options.sid } : {}),
+        };
+        const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+        const sig = createHmac('sha256', this.signingSecret).update(body).digest('base64url');
+        const token = `dst1.${body}.${sig}`;
+        const record = this.tokens().insert({
+            id: jti,
+            jti,
+            principalId,
+            kind: options.kind,
+            scopes: options.scopes ?? [],
+            ...(options.audience !== undefined ? { audience: options.audience } : {}),
+            actChain: options.actChain ?? [],
+            issuedAt: issuedAt.toISOString(),
+            expiresAt: expiresAt.toISOString(),
+            issuedBy: options.issuedBy ?? 'api',
+            ...(options.sid !== undefined ? { sid: options.sid } : {}),
+            ...(options.chainId !== undefined ? { chainId: options.chainId } : {}),
+            ...(options.delegatedUserId !== undefined ? { delegatedUserId: options.delegatedUserId } : {}),
+            ...(options.delegationAudience !== undefined ? { delegationAudience: options.delegationAudience } : {}),
+            ...(options.label !== undefined ? { label: options.label } : {}),
+        });
+        return { token, record };
+    }
+    /**
+     * 委托令牌交换（MCP 治理契约 §3，RFC 8693 语义子集）：
+     *   - 人类调用者：可为目标 agent/app principal 签发 OBO 委托令牌（sub=用户，act=调用者+目标）；
+     *   - 机器调用者（agent/app 凭证）：仅可携带 userId 换取 sub=该用户 的委托令牌（act=调用者主体）；
+     *   - 授权事实校验 fail-closed：delegationGuard 未注入一律拒绝（DELEGATION_GUARD_UNAVAILABLE）；
+     *   - audience 强校验：必须 mcp:service:<slug> 或 plugin:<id> 形态（复用 issueToken 既有收敛）；
+     *   - scopes = 请求 ∩ 调用者 scopes ∩ 目标 principal scopes（verify 侧 delegate: 前缀二次夹紧）；
+     *   - TTL 默认 900s 上限 3600s；act 链（human 之后）跳数 ≤ 4。
+     * issueOnBehalfOf 保留不动（旧链路兼容）。
+     */
+    async exchangeDelegatedToken(input) {
+        if (!this.delegationGuard) {
+            throw new DelegationError('DELEGATION_GUARD_UNAVAILABLE', t('委托授权钩子未装配（fail-closed），令牌交换被拒绝'));
+        }
+        // audience 形态强校验：仅接受服务级 MCP 与插件命名空间两种形态
+        const audience = String(input.audience ?? '');
+        if (!(audience.startsWith('mcp:service:') && audience.length > 'mcp:service:'.length)
+            && !(audience.startsWith('plugin:') && audience.length > 'plugin:'.length)) {
+            throw new DelegationError('DELEGATION_AUDIENCE_INVALID', t('委托令牌受众必须是 mcp:service:<slug> 或 plugin:<id> 形态'));
+        }
+        const ttlSeconds = Math.min(Math.max(Math.floor(Number(input.ttlSeconds ?? DELEGATION_TTL_DEFAULT_SECONDS)) || DELEGATION_TTL_DEFAULT_SECONDS, 1), DELEGATION_TTL_MAX_SECONDS);
+        const caller = input.caller;
+        const callerEntry = { principalId: caller.principal.id, name: caller.principal.name, type: caller.principal.type };
+        let subjectPrincipalId;
+        let subjectUserId;
+        let actChain;
+        let targetScopes;
+        if (caller.principal.type === 'human') {
+            // 人类调用者：目标 agent/app principal 必填，sub=用户（本人或显式指定的 subject）
+            if (!input.targetPrincipalId) {
+                throw new DelegationError('DELEGATION_TARGET_REQUIRED', t('人类调用者必须指定目标主体（targetPrincipalId，agent/app）'));
+            }
+            const target = this.principals().get(input.targetPrincipalId);
+            if (!target || target.type !== 'machine' || !(target.refType === 'agent' || target.refType === 'app')) {
+                throw new DelegationError('DELEGATION_TARGET_INVALID', t('目标主体不存在或不是 agent/app 机器主体'));
+            }
+            subjectUserId = input.userId ?? caller.principal.refId ?? '';
+            if (!subjectUserId)
+                throw new DelegationError('DELEGATION_USER_REQUIRED', t('调用者令牌缺少用户身份（refId），无法确定委托 subject'));
+            // subject 用户必须真实存在且在册（显式指定他人时校验档案，防拼错主体）
+            const subjectUser = this.ctx.iam.users().get(subjectUserId);
+            if (!subjectUser)
+                throw new DelegationError('DELEGATION_USER_NOT_FOUND', t('委托 subject 用户不存在：{id}', { id: subjectUserId }));
+            if (subjectUser.status !== 'active')
+                throw new DelegationError('DELEGATION_USER_INACTIVE', t('委托 subject 用户状态异常（{status}），拒绝签发', { status: subjectUser.status }));
+            const subjectPrincipal = this.ensureHumanPrincipal(subjectUser.id, subjectUser.displayName);
+            subjectPrincipalId = subjectPrincipal.id;
+            actChain = [...caller.actChain, callerEntry, { principalId: target.id, name: target.name, type: target.type }];
+            targetScopes = this.resolveMachineScopes(target);
+        }
+        else {
+            // 机器调用者：两种模式
+            //  ① 自委托（不传 userId/targetPrincipalId）：sub=调用者自身，act 链为空——即计划 §6.2
+            //     「Agent 自身调用」形态（sub=agent:xxx, aud=mcp:service:<slug>）。平台长期机器凭证
+            //     不出域，只换出「短期 + 绑定单一服务受众」的令牌（aud 强校验在数据面强制）。
+            //  ② 代用户委托（传 userId）：sub=该用户，act 链含调用者主体（既有语义不变）。
+            if (input.targetPrincipalId) {
+                throw new DelegationError('DELEGATION_TARGET_NOT_ALLOWED', t('机器调用者仅可携带 userId 换取委托令牌（不可指定 targetPrincipalId）'));
+            }
+            if (!input.userId) {
+                // 自委托：主体即调用者自身，无需用户档案与绑定校验
+                subjectPrincipalId = caller.principal.id;
+                actChain = [];
+                targetScopes = caller.scopes;
+            }
+            else {
+                const user = this.ctx.iam.users().get(input.userId);
+                if (!user)
+                    throw new DelegationError('DELEGATION_USER_NOT_FOUND', t('委托 subject 用户不存在：{id}', { id: input.userId }));
+                if (user.status !== 'active')
+                    throw new DelegationError('DELEGATION_USER_INACTIVE', t('委托 subject 用户状态异常（{status}），拒绝签发', { status: user.status }));
+                const subjectPrincipal = this.ensureHumanPrincipal(user.id, user.displayName);
+                subjectUserId = user.id;
+                subjectPrincipalId = subjectPrincipal.id;
+                actChain = [...caller.actChain, callerEntry];
+                targetScopes = this.ctx.iam.userPermissions(user.id);
+            }
+        }
+        // act 链跳数：链首为 human 时其自身不计（human 之后 ≤ 4）；链首即机器时全部计（subject 用户为链外 human）
+        const jumps = actChain.length > 0 && actChain[0].type === 'human' ? actChain.length - 1 : actChain.length;
+        if (jumps > DELEGATION_CHAIN_MAX_JUMPS) {
+            throw new DelegationError('DELEGATION_CHAIN_TOO_LONG', t('委托链过长：human 之后跳数 {jumps} 超过上限 {max}', { jumps, max: DELEGATION_CHAIN_MAX_JUMPS }));
+        }
+        // 授权事实校验（fail-closed）：guard 拒绝/不可用即终止
+        const allowed = await this.delegationGuard({
+            userId: subjectUserId,
+            ...(input.targetPrincipalId !== undefined ? { targetPrincipalId: input.targetPrincipalId } : {}),
+            caller: {
+                principalId: caller.principal.id,
+                kind: caller.principal.type,
+                ...(caller.principal.refType !== undefined ? { refType: caller.principal.refType } : {}),
+                ...(caller.principal.refId !== undefined ? { refId: caller.principal.refId } : {}),
+            },
+        });
+        if (!allowed) {
+            throw new DelegationError('DELEGATION_DENIED', t('委托授权校验未通过（绑定关系/归属/管理员白名单均未命中）'));
+        }
+        // scopes 三方交集：请求 ∩ 调用者实时 scopes ∩ 目标 principal scopes（'*' 按既有交集语义收敛）
+        const requested = input.scopes ?? caller.scopes;
+        const scopes = intersectScopes(intersectScopes(requested, caller.scopes), targetScopes);
+        return this.issueToken(subjectPrincipalId, {
+            kind: 'machine',
+            ttlHours: ttlSeconds / 3600,
+            scopes,
+            audience,
+            actChain,
+            issuedBy: `delegate:${caller.principal.id}`,
+            delegatedUserId: subjectUserId,
+            delegationAudience: audience,
+        });
+    }
+    /** 注册委托授权事实钩子（宿主装配时注入；传 undefined 恢复 fail-closed 拒绝态）。 */
+    setDelegationGuard(fn) {
+        this.delegationGuard = fn;
+    }
+    /** on-behalf-of：以当前主体身份为另一主体签发透传令牌（act 链叠加）。 */
+    issueOnBehalfOf(parent, targetPrincipalId) {
+        const target = this.principals().get(targetPrincipalId);
+        if (!target)
+            throw new Error(t('目标身份不存在：{id}', { id: targetPrincipalId }));
+        const actChain = [
+            ...parent.actChain,
+            { principalId: parent.principal.id, name: parent.principal.name, type: parent.principal.type },
+        ];
+        return this.issueToken(targetPrincipalId, {
+            kind: 'machine',
+            ttlHours: 1,
+            scopes: intersectScopes(parent.scopes, target.scopes),
+            actChain,
+            issuedBy: `obo:${parent.principal.id}`,
+        });
+    }
+    /**
+     * 校验令牌。options.audience 指定时执行受众校验：令牌 aud 不匹配即拒绝
+     * （v1.2 第 1 步：一个泄漏的插件令牌拿不到平台其它服务）。
+     */
+    verify(tokenString, options = {}) {
+        const parts = tokenString.split('.');
+        if (parts.length !== 3 || parts[0] !== 'dst1')
+            throw new Error(t('令牌格式不合法'));
+        if (!this.signatureMatches(parts[1], parts[2]))
+            throw new Error(t('令牌签名校验失败'));
+        let payload;
+        try {
+            payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
+        }
+        catch {
+            throw new Error(t('令牌载荷解析失败'));
+        }
+        if (payload.iss !== 'dsh-ops-authn')
+            throw new Error(t('令牌签发方（iss）不匹配'));
+        if (payload.exp * 1000 < Date.now())
+            throw new Error(t('令牌已过期'));
+        if (options.audience !== undefined) {
+            if (payload.aud === undefined)
+                throw new Error(t('令牌未绑定受众（aud），目标服务要求受众校验'));
+            if (payload.aud !== options.audience)
+                throw new Error(t('令牌受众不匹配：期望 {expected}，实际 {actual}', { expected: options.audience, actual: payload.aud }));
+        }
+        const record = this.tokens().get(payload.jti);
+        if (!record)
+            throw new Error(t('令牌不存在或已被清理'));
+        if (record.revokedAt)
+            throw new Error(t('令牌已被吊销：{reason}', { reason: record.revokedReason ?? t('策略吊销') }));
+        const principal = this.principals().get(record.principalId);
+        if (!principal)
+            throw new Error(t('令牌主体不存在'));
+        if (principal.status !== 'active')
+            throw new Error(t('令牌主体已禁用'));
+        // 人机均实时解析：human 按用户角色、machine 按机器角色+附加权限点，角色变更即时同步到存量令牌
+        let scopes = principal.type === 'human'
+            ? this.ctx.iam.userPermissions(principal.refId ?? '')
+            : this.resolveMachineScopes(principal);
+        // QA A-07：OBO 令牌签发时 scopes 取「父链 ∩ 目标」交集——验签若只按主体实时解析，
+        // 交集即被丢弃（透传令牌反而拿到目标全量权限）。对 OBO 签发的令牌按签发交集二次夹紧：
+        // 实时权限收缩仍然生效（交集），但不再放大出签发时刻授予之外的能力。
+        // MCP 治理（契约 §3）：delegate: 前缀的委托令牌同口径（签发时已做三方交集，实时只收不放）。
+        if (record.issuedBy?.startsWith('obo:') || record.issuedBy?.startsWith('delegate:')) {
+            scopes = intersectScopes(scopes, record.scopes);
+        }
+        this.tokens().update(record.id, { lastUsedAt: new Date().toISOString() });
+        return { principal, token: record, scopes, actChain: record.actChain };
+    }
+    hasPermission(verified, point) {
+        return verified.scopes.includes('*') || verified.scopes.includes(point);
+    }
+    revokeToken(jti, reason) {
+        const record = this.tokens().get(jti);
+        if (!record)
+            throw new Error(t('令牌不存在：{id}', { id: jti }));
+        if (record.revokedAt)
+            return record;
+        const updated = this.tokens().update(record.id, {
+            revokedAt: new Date().toISOString(),
+            revokedReason: reason,
+        });
+        this.ctx.platformBus.emit(PlatformEvents.TokenRevoked, { jti, principalId: record.principalId, reason });
+        return updated;
+    }
+    revokePrincipalTokens(principalId, reason) {
+        let count = 0;
+        for (const token of this.tokens().find((item) => item.principalId === principalId && !item.revokedAt)) {
+            this.revokeToken(token.jti, reason);
+            count++;
+        }
+        return count;
+    }
+    /** 令牌是否仍活跃（DEF-03：过期/已轮转的记录不计入「活跃令牌」，避免计数随运行时长失真）。 */
+    isTokenActive(token, now = Date.now()) {
+        if (token.revokedAt)
+            return false;
+        if (new Date(token.expiresAt).getTime() <= now)
+            return false;
+        // 已轮转的 refresh token（同链已换发新令牌）不再是活跃凭证
+        if (token.kind === 'refresh' && token.rotatedAt)
+            return false;
+        return true;
+    }
+    activeTokenCount(principalId) {
+        return this.tokens().find((item) => item.principalId === principalId && this.isTokenActive(item)).length;
+    }
+}
+function intersectScopes(a, b) {
+    if (a.includes('*'))
+        return [...b];
+    if (b.includes('*'))
+        return [...a];
+    const setB = new Set(b);
+    return a.filter((scope) => setB.has(scope));
+}
+export const name = 'authn';
+export const inject = ['opsStorage', 'platformBus', 'iam', 'httpServer'];
+export function apply(ctx) {
+    ctx.plugin(AuthnService);
+    ctx.plugin(OidcService);
+    ctx.plugin(EntryTicketService);
+    ctx.plugin(authnTools);
+}

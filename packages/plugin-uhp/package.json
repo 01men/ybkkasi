@@ -5,7 +5,7 @@
   "type": "module",
   "description": "UHP（Unified Harness Protocol）执行驱动层——平台以统一接口驱动 dsh/外部 harness 真正执行任务",
   "exports": {
-    ".": "./src/index.ts",
+    ".": "./src/index.js",
     "./*": "./src/*"
   }
 }

@@ -17,7 +17,7 @@
 #     以 /rq 前缀挂进 dsh webServer——单进程单入口，无需另起独立进程
 - insert:
     - id: ops-platform-core
-      name: dsh-enterprise-ops/packages/platform-core/src/index.ts
+      name: dsh-enterprise-ops/packages/platform-core/src/index.js
       config:
         provideToolRuntime: false
         startHttp: false
@@ -30,74 +30,74 @@
     #   2. 浏览器打开本机配置页 http://127.0.0.1:7390 可视化填写/更新
     #   3. 已有机器凭证时 connect_login 直接配置
     - id: ops-connect
-      name: dsh-enterprise-ops/packages/plugin-connect/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-connect/src/index.js
       config:
         role: client
     - id: ops-resource-core
-      name: dsh-enterprise-ops/packages/plugin-resource-core/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-resource-core/src/index.js
     - id: ops-iam
-      name: dsh-enterprise-ops/packages/plugin-iam/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-iam/src/index.js
     - id: ops-authn
-      name: dsh-enterprise-ops/packages/plugin-authn/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-authn/src/index.js
     - id: ops-usage
-      name: dsh-enterprise-ops/packages/plugin-usage/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-usage/src/index.js
     - id: ops-audit
-      name: dsh-enterprise-ops/packages/plugin-audit/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-audit/src/index.js
     - id: ops-market
-      name: dsh-enterprise-ops/packages/plugin-market/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-market/src/index.js
     # 连接器纳管（open-connector 数据面网关适配）：依赖 iam/usage/audit，先于 mcp/modelgw（billing 已下线封存，M0-2）
     - id: ops-connector
-      name: dsh-enterprise-ops/packages/plugin-connector/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-connector/src/index.js
     - id: ops-mcp
-      name: dsh-enterprise-ops/packages/plugin-mcp/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-mcp/src/index.js
     # NAS（FS 文件存储）资产：先于 skillhub 加载（skillhub 上架时经 nasRegistry 上传 skill.zip）
     - id: ops-nas
-      name: dsh-enterprise-ops/packages/plugin-nas/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-nas/src/index.js
     - id: ops-skillhub
-      name: dsh-enterprise-ops/packages/plugin-skillhub/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-skillhub/src/index.js
     - id: ops-agent
-      name: dsh-enterprise-ops/packages/plugin-agent/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-agent/src/index.js
     - id: ops-app
-      name: dsh-enterprise-ops/packages/plugin-app/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-app/src/index.js
     - id: ops-modelgw
-      name: dsh-enterprise-ops/packages/plugin-modelgw/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-modelgw/src/index.js
     # 平台自更新：上游版本检查 + Agent 工具（发现新版本提示升级，source 形态可一键执行）
     - id: ops-update
-      name: dsh-enterprise-ops/packages/plugin-update/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-update/src/index.js
     # 门户数据通道（公开只读拉取端点）：必须先于 console 装配——在其鉴权中间件之前截获 /api/portal/*
     - id: ops-portal
-      name: dsh-enterprise-ops/packages/plugin-portal/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-portal/src/index.js
     # 控制台 REST 网关 + SPA（Bearer 鉴权/工具桥/MCP 端点/静态托管）
     - id: ops-console
-      name: dsh-enterprise-ops/packages/plugin-console/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-console/src/index.js
     # 部门 Agent 工作台面板（/panel 静态 + /api/panel/* REST）：REST 鉴权依赖 console 中间件，须在其后装配
     - id: ops-panel-core
-      name: dsh-enterprise-ops/packages/plugin-panel-core/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-panel-core/src/index.js
     # 事务流引擎（/api/flow/*：TF 编排/模板库/SLA/甘特）：guarded 路由依赖 console 中间件，须在其后装配
     - id: ops-flow-core
-      name: dsh-enterprise-ops/packages/plugin-flow-core/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-flow-core/src/index.js
     # 执行中枢（/api/exec/*：目标血缘/任务执行锁/心跳唤醒/例行调度）：依赖 console 中间件与
     # resourceCore/agentRegistry/modelgw/flow 服务，须在 flow-core 之后装配
     - id: ops-exec-hub
-      name: dsh-enterprise-ops/packages/plugin-exec-hub/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-exec-hub/src/index.js
     # 数字员工域（员工/任用/permit/受控调用/交付验收）：/api/workforce/* guarded 路由依赖 console 中间件，
     # 员工工作路径依赖 exec-hub 先行，须在其后、钉钉桥接之前装配；装配完成后经 workforcePolicy 窄端口登记策略实现
     - id: ops-workforce
-      name: dsh-enterprise-ops/packages/plugin-workforce/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-workforce/src/index.js
     # 钉钉桥接（群桥/出向投递/审批推送/告警通道）：订阅 panel.message.created / audit.alert.fired
     - id: ops-dingtalk-bridge
-      name: dsh-enterprise-ops/packages/plugin-dingtalk-bridge/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-dingtalk-bridge/src/index.js
     # UHP 执行驱动（/v1/uhp 协议面 + /api/uhp/* guarded 路由）：依赖 console 中间件与 modelgw 先行；
     # 与 A2A 协作平面只走事件总线联动（a2a.task.dispatch/progress/cancel）
     - id: ops-uhp
-      name: dsh-enterprise-ops/packages/plugin-uhp/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-uhp/src/index.js
     # A2A 协作平面（well-known 卡片/目录/JSON-RPC/治理五查/协商引擎/验收/巡检）：
     # 卡片授权集投影依赖 skillhub/mcp/agent 先行，guarded 路由依赖 console 中间件
     - id: ops-a2a
-      name: dsh-enterprise-ops/packages/plugin-a2a/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-a2a/src/index.js
     # 单进程单入口：把元冰可数据面挂进 dsh webServer（/rq 前缀），必须在 console 之后装配
     - id: ops-dsh-bridge
-      name: dsh-enterprise-ops/packages/plugin-dsh-bridge/src/index.ts
+      name: dsh-enterprise-ops/packages/plugin-dsh-bridge/src/index.js
       config:
         mountPath: /rq
     # 会话侧注入插件（WP-06）：四态执行卡 + 👍/👎 反馈条（dsh.client 双面插件）。

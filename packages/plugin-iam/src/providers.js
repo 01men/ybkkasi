@@ -1,0 +1,225 @@
+/**
+ * IdentityProviderAdapter —— 统一身份源适配层（融合自 OS-skill/auth-identity 模块设计）。
+ *
+ * 登录主流程只面向本接口编程，不感知钉钉/飞书/企微差异；
+ * 新增身份源 = 新增一个 Adapter 实现 + 连接器配置插一行。
+ *
+ * 双模式（生态设计 v1.2 第 0 步，M7 消解）：
+ *   - real ：配置 appKey/appSecret 后走真实钉钉 OpenAPI（可指定 apiBase 指向代理/专有部署）。
+ *   - mock ：未配置凭证时的显式降级——内置演示目录，healthCheck 标注 mock:true，禁止冒充真实。
+ */
+import { t } from "../../platform-i18n/src/index.js";
+export class ProviderAuthError extends Error {
+    code;
+    constructor(message, code = 'PROVIDER_AUTH_FAILED') {
+        super(message);
+        this.code = code;
+    }
+}
+/** 钉钉演示目录（mock 模式与 OrgConnector 共享同一份远端数据）。 */
+export const DINGTALK_DIRECTORY = {
+    corpId: 'ding-yuanbingke',
+    users: [
+        { unionId: 'dd_u001', name: '陈远舟', jobNumber: 'DD0001', email: 'chenyz@yuanbingke.com' },
+        { unionId: 'dd_u002', name: '林小满', jobNumber: 'DD0002', email: 'linxm@yuanbingke.com' },
+        { unionId: 'dd_u003', name: '周既白', jobNumber: 'DD0003', email: 'zhoujb@yuanbingke.com' },
+        { unionId: 'dd_u004', name: '苏砚秋', jobNumber: 'DD0004', email: 'suyq@yuanbingke.com' },
+        { unionId: 'dd_u005', name: '何青梧', jobNumber: 'DD0005', email: 'heqw@yuanbingke.com' },
+        { unionId: 'dd_u006', name: '顾星阑', jobNumber: 'DD0006', email: 'guxl@yuanbingke.com' },
+        { unionId: 'dd_u007', name: '叶栖迟', jobNumber: 'DD0007', email: 'yqz@yuanbingke.com' },
+    ],
+};
+/** code 一次性消费窗口：窗口内重放拒绝，窗口外视为新授权码周期（演示友好且语义正确）。 */
+const CODE_TTL_MS = 5 * 60_000;
+/** 钉钉 Auth Adapter：mock 降级实现（演示）。 */
+export class DingTalkAuthAdapter {
+    type = 'dingtalk';
+    label = '钉钉';
+    mock = true;
+    consumedCodes = new Map();
+    async buildAuthorizeUrl(scene, state, redirectUri, _options) {
+        if (scene === 'in_app')
+            return null;
+        // 不带 prompt=consent：已授权过的用户（浏览器持有钉钉会话）可静默通过，缩短回跳链路
+        // （mock 无真实授权页，promptConsent 仅作签名兼容，不产生行为差异）
+        const params = new URLSearchParams({
+            client_id: 'demo-app-key',
+            redirect_uri: redirectUri,
+            response_type: 'code',
+            scope: 'openid corpid',
+            state,
+        });
+        return `https://login.dingtalk.com/oauth2/auth?${params}`;
+    }
+    async exchangeCode(code) {
+        const consumedAt = this.consumedCodes.get(code);
+        const now = Date.now();
+        if (consumedAt !== undefined && now - consumedAt < CODE_TTL_MS) {
+            throw new ProviderAuthError(t('授权码已被使用（code 仅可消费一次）'), 'CODE_REPLAY');
+        }
+        const user = DINGTALK_DIRECTORY.users.find((item) => item.jobNumber === code || item.unionId === code);
+        if (!user)
+            throw new ProviderAuthError(t('授权码无效或已过期'), 'INVALID_CODE');
+        this.consumedCodes.set(code, now);
+        return {
+            accessToken: `mock-user-token-${user.unionId}-${now}`,
+            expiresIn: 7200,
+            raw: { unionId: user.unionId, code },
+        };
+    }
+    async getUserInfo(tokenSet) {
+        const raw = tokenSet.raw;
+        const user = DINGTALK_DIRECTORY.users.find((item) => item.unionId === raw.unionId);
+        if (!user)
+            throw new ProviderAuthError(t('用户档案不存在'), 'PROFILE_NOT_FOUND');
+        return { ...user, corpId: DINGTALK_DIRECTORY.corpId };
+    }
+    normalizeProfile(raw) {
+        const record = raw;
+        return {
+            providerUserId: record.unionId,
+            corpId: record.corpId,
+            name: record.name,
+            ...(record.email !== undefined ? { email: record.email } : {}),
+        };
+    }
+}
+/**
+ * 钉钉 Auth Adapter：真实 OpenAPI 实现。
+ * 链路（与钉钉官方文档对齐）：
+ *   扫码授权 → POST /v1.0/oauth2/userAccessToken（clientId/clientSecret/code → accessToken）
+ *   → GET /v1.0/contact/users/me（Bearer accessToken → unionId/name/email）
+ */
+export class RealDingTalkAuthAdapter {
+    type = 'dingtalk';
+    label = '钉钉';
+    mock = false;
+    consumedCodes = new Map();
+    credentials;
+    constructor(credentials) {
+        this.credentials = credentials;
+    }
+    get apiBase() {
+        return this.credentials.apiBase ?? 'https://api.dingtalk.com';
+    }
+    async buildAuthorizeUrl(scene, state, redirectUri, options) {
+        if (scene === 'in_app')
+            return null;
+        // 默认不带 prompt=consent：已授权过的用户（浏览器持有钉钉会话）可静默通过，缩短回跳链路；
+        // 组织归属由用户在钉钉「选择你加入的组织」页一次性选定，平台侧不再要求预选主体。
+        // promptConsent=true 时强制弹授权确认页：应用新增权限点后老用户的历史授权快照不含新 scope，
+        // 静默换到的 userAccessToken 调 users/me 会 403（AccessTokenPermissionDenied），需重授权一次刷新。
+        const params = new URLSearchParams({
+            client_id: this.credentials.appKey,
+            redirect_uri: redirectUri,
+            response_type: 'code',
+            scope: 'openid corpid',
+            state,
+        });
+        if (options?.promptConsent)
+            params.set('prompt', 'consent');
+        return `https://login.dingtalk.com/oauth2/auth?${params}`;
+    }
+    /**
+     * 登录可用性预检：拉取一次授权页，识别 IdP 侧应用级拒绝。
+     * 钉钉把「AppKey 不属于该登录应用 / 未开通扫码登录」表现为 HTTP 200 的
+     * `__ERROR_PAGE_VARS`（errorCode 900103「应用不存在」），用户在浏览器里只看到一张
+     * 无法自救的错误页；服务端先探一次，就能在登录页给出「去开发者后台开哪一项」的指引。
+     * 网络失败/页面结构变化一律视为 ok（预检不作为登录门禁，只做增强）。
+     */
+    async probeAuthorize(redirectUri) {
+        const params = new URLSearchParams({
+            client_id: this.credentials.appKey,
+            redirect_uri: redirectUri,
+            response_type: 'code',
+            scope: 'openid corpid',
+            state: 'probe',
+        });
+        try {
+            const response = await fetch(`https://login.dingtalk.com/oauth2/auth?${params}`, {
+                headers: { 'user-agent': 'dsh-ops-authorize-probe' },
+                signal: AbortSignal.timeout(5000),
+            });
+            const html = await response.text();
+            const match = /errorCode:\s*'([^']+)'[\s\S]*?errorMsg:\s*'((?:[^'\\]|\\.)*)'/.exec(html);
+            if (!match)
+                return { ok: true };
+            const raw = match[2].replace(/\\u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+            // 钉钉错误页的 errorMsg 随界面语言变化（中文「应用不存在」/英文 Application does not exist），
+            // 统一按错误码给中文原因，避免把 IdP 原文直接抛给用户。
+            const known = {
+                '900103': t('钉钉应用不存在：当前 AppKey 不是该企业已开通扫码登录的应用（或被删除/停用）'),
+                '900108': t('钉钉应用未开通登录能力：需在开发者后台为企业内部应用开启「登录与分享」'),
+            };
+            return { ok: false, code: match[1], message: known[match[1]] ?? raw };
+        }
+        catch {
+            return { ok: true };
+        }
+    }
+    async exchangeCode(code) {
+        const consumedAt = this.consumedCodes.get(code);
+        const now = Date.now();
+        if (consumedAt !== undefined && now - consumedAt < CODE_TTL_MS) {
+            throw new ProviderAuthError(t('授权码已被使用（code 仅可消费一次）'), 'CODE_REPLAY');
+        }
+        const response = await fetch(`${this.apiBase}/v1.0/oauth2/userAccessToken`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+                clientId: this.credentials.appKey,
+                clientSecret: this.credentials.appSecret,
+                code,
+                grantType: 'authorization_code',
+            }),
+        });
+        const payload = (await response.json().catch(() => ({})));
+        if (!response.ok || !payload.accessToken) {
+            throw new ProviderAuthError(t('钉钉 userAccessToken 换取失败（HTTP {status}）', { status: response.status }), 'INVALID_CODE');
+        }
+        this.consumedCodes.set(code, now);
+        return {
+            accessToken: payload.accessToken,
+            ...(payload.refreshToken !== undefined ? { refreshToken: payload.refreshToken } : {}),
+            expiresIn: payload.expireIn ?? 7200,
+            raw: { accessToken: payload.accessToken, corpId: payload.corpId ?? this.credentials.corpId },
+        };
+    }
+    async getUserInfo(tokenSet) {
+        const response = await fetch(`${this.apiBase}/v1.0/contact/users/me`, {
+            headers: { 'x-acs-dingtalk-access-token': tokenSet.accessToken },
+        });
+        const bodyText = await response.text().catch(() => '');
+        let payload = {};
+        try {
+            payload = JSON.parse(bodyText);
+        }
+        catch {
+            payload = {};
+        }
+        if (!response.ok) {
+            // 诊断透出：钉钉返回体含 errcode/message/requiredScopes，token 企业用于识别「选错组织」场景
+            const tokenCorpId = tokenSet.raw.corpId ?? t('未知');
+            // AccessTokenPermissionDenied（requiredScopes 未覆盖）：多为应用新增权限点后老用户授权快照未刷新，
+            // 单独错误码供回调层识别并自动发起一次 prompt=consent 重授权
+            const scopeDenied = bodyText.includes('AccessTokenPermissionDenied');
+            throw new ProviderAuthError(t('钉钉用户档案获取失败（HTTP {status}，token企业={corpId}）：{body}', { status: response.status, corpId: tokenCorpId, body: bodyText.slice(0, 500) }), scopeDenied ? 'PROVIDER_SCOPE_DENIED' : 'PROFILE_NOT_FOUND');
+        }
+        // 优先采用用户在钉钉组织选择页实际选中的企业（userAccessToken 响应回传的 corpId），
+        // 使「选定哪个组织就以哪个组织的身份命中身份链接」；无回传时按连接器归属兜底
+        const rawCorpId = tokenSet.raw.corpId;
+        return { ...payload, corpId: rawCorpId || this.credentials.corpId };
+    }
+    normalizeProfile(raw) {
+        const record = raw;
+        const providerUserId = record.unionId ?? record.userId;
+        if (!providerUserId)
+            throw new ProviderAuthError(t('钉钉档案缺少 unionId/userId'), 'PROFILE_NOT_FOUND');
+        return {
+            providerUserId,
+            corpId: record.corpId ?? this.credentials.corpId,
+            name: record.name ?? record.nick ?? providerUserId,
+            ...(record.email !== undefined && record.email !== '' ? { email: record.email } : {}),
+        };
+    }
+}

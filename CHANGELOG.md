@@ -4,6 +4,17 @@
 
 （本节为空：自 v1.7.0 起的新变更在此累积）
 
+### dsh 插件挂载：入口预编译为 `.js`，`dsh plugin add` 装完即可挂（2026-12-27）
+
+- **根因**：`packages/*/src/index.ts` 作为入口被 `dsh plugin add` 装进 `<profile>/node_modules/` 后，
+  Node 不允许对 `node_modules` 下的 `.ts` 做类型剥离 → 27 条 `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING`（此前 `c49c827` 的文档标注）。
+- **修法**：随包预编译同级 `.js`（176 个，类型擦除、不改语义；`npm run build` = `npx -y typescript@5.8.3 tsc -p tsconfig.build.json`，
+  `noCheck` + `rewriteRelativeImportExtensions`），`cordis.patch.yml` 26 条与 28 个包 `exports` 改指 `.js`；
+  新增根 `tsconfig.build.json` 与 `build` 脚本。
+- **实测**（dsh 0.2.2-rc.5 / Node 22.23.4，干净 `web` 模板 profile）：`dsh plugin --profile web add` 后启动无未激活条目，
+  `/rq` 200/7631、`/rq/api/health` 200（`apiRoutes` 513）、`/rq/docs` 200；`npm run selftest` 2037/2038（唯一红 ddws 为 main 长期红）。
+- 文档同步：README（中/en/ja）与 `docs/deploy-enterprise.md` 第三节/第四节从「已知问题」改为已修说明。
+
 ### 贡献者致谢（补记）
 
 - **fr-FR 全链支持** —— [Tauziet40](https://github.com/Tauziet40)（PR #32：5 提交 / 46 文件 / 2,377 键）。v1.7.0 是首个包含 fr-FR 词典的 Release；品牌越界提交已由其自行 revert（4422693），未纳入本批。

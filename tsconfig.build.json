@@ -1,0 +1,17 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "lib": ["ES2023", "DOM"],
+    "skipLibCheck": true,
+    "noCheck": true,
+    "rewriteRelativeImportExtensions": true,
+    "outDir": ".",
+    "rootDir": ".",
+    "declaration": false,
+    "sourceMap": false
+  },
+  "include": ["packages/**/*.ts"],
+  "exclude": ["**/node_modules/**", "**/*.test.ts", "**/*.d.ts"]
+}

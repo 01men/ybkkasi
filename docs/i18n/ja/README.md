@@ -106,11 +106,12 @@ npm start            # 既定で http://127.0.0.1:7300 を起動
 
 デモデータを含めて評価する場合は `DEMO_SEED=1 npm start`。dsh ホストへのバンドルインストールは
 `dsh plugin --profile web add github:01men/ybkkasi`（データプレーンは `/rq` プレフィックスでマウント）。
-ただし **2026-12-22 実測の既知問題**：インストール自体は成功するが（profile の依存に `dsh-enterprise-ops 1.6.0` が入る）、
-dsh 起動時に `27 entries did not activate` となり、各エントリが
-`ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` で失敗します。本リポジトリのエントリは `packages/*/src/index.ts` であり、
-Node は **`node_modules` 配下の `.ts` の型ストリップを許可していません**（dsh 0.2.2-rc.5 / Node 22.23.4・Node 24 で再現、
-`file:` のローカルパス指定でも再現）。修正されるまでは**ソースからのマウント**または**独立インスタンス**（`npm ci && npm start`）を使ってください。
+**2026-12-27 実測で修正済み**：インストール後、そのままマウントできます。以前は `27 entries did not activate` となり、
+各エントリが `ERR_UNSUPPORTED_NODE_MODULES_TYPE_STRIPPING` で失敗していました（エントリが `packages/*/src/index.ts` で、
+Node が **`node_modules` 配下の `.ts` の型ストリップを許可しない**ため）。現在はコンパイル済みの同级 `.js` エントリ
+（`packages/*/src/*.js`、`npm run build` で生成、型消去のみ）を同梱し、`cordis.patch.yml` の 26 条目と各パッケージの
+`exports` がすべて `.js` を指します。dsh 0.2.2-rc.5 / Node 22.23.4 で実測: 起動時の未アクティブ項目なし、
+`/rq`・`/rq/api/health`・`/rq/docs` はすべて 200。**ソースからのマウント**や**独立インスタンス**（`npm ci && npm start`）も引き続き利用できます。
 独立インスタンス・Docker・デモ・REST API には影響しません。
 
 手順の全文（初回ログイン・デモアカウント・品質ゲート・CLI 入門・自己更新を含む）は

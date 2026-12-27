@@ -1,0 +1,385 @@
+import { Service } from '@deepseek-ai/cordis';
+import { createRestGate } from "../../platform-core/src/index.js";
+import { PlatformEvents, newId } from "../../platform-core/src/index.js";
+import { t } from "../../platform-i18n/src/index.js";
+export const FLOW_STEP_ACTIONS = ['start', 'complete', 'block', 'restart', 'skip'];
+const STEP_TRANSITIONS = {
+    start: { from: ['pending'], to: 'running' },
+    complete: { from: ['running'], to: 'done' },
+    block: { from: ['running'], to: 'blocked' },
+    restart: { from: ['blocked'], to: 'running' },
+    skip: { from: ['pending', 'running', 'blocked'], to: 'skipped' },
+};
+/** SLA 校验（C-07）：必须为正数——非法值会让 dueAt 早于 createdAt（出生即逾期/overdueMinutes 为负）。 */
+const assertSlaMinutes = (value) => {
+    if (!Number.isFinite(value) || value <= 0)
+        throw new Error(t('slaMinutes 必须为正数（分钟），收到：{value}', { value }));
+};
+// ---------------------------------------------------------------------------
+// 服务
+// ---------------------------------------------------------------------------
+export class FlowService extends Service {
+    static provide = 'flow';
+    constructor(ctx) {
+        super(ctx, 'flow');
+    }
+    // -- 集合 -----------------------------------------------------------------
+    flows() {
+        const collection = this.ctx.opsStorage.collection('flow:flows');
+        collection.uniqueOn('flow_code', (item) => item.code);
+        return collection;
+    }
+    templates() {
+        const collection = this.ctx.opsStorage.collection('flow:templates');
+        collection.uniqueOn('template_code', (item) => item.code);
+        return collection;
+    }
+    // -- 模板库（3-2） ----------------------------------------------------------
+    upsertTemplate(input) {
+        this.validateStepDraft(input.steps);
+        if (!input.code?.trim() || !/^[A-Za-z0-9._-]{2,64}$/.test(input.code))
+            throw new Error(t('模板 code 非法（字母/数字/._-，2-64 位）：{code}', { code: input.code }));
+        if (!input.name?.trim())
+            throw new Error(t('模板名称必填'));
+        if (input.slaMinutes !== undefined)
+            assertSlaMinutes(input.slaMinutes);
+        const existing = this.templates().findOne((item) => item.code === input.code);
+        const payload = {
+            code: input.code.trim(),
+            name: input.name.trim(),
+            ...(input.sceneCode ? { sceneCode: input.sceneCode } : {}),
+            ...(input.description ? { description: input.description } : {}),
+            steps: input.steps.map((step) => ({
+                key: step.key, name: step.name, actorType: step.actorType,
+                ...(step.assignee ? { assignee: step.assignee } : {}),
+                ...(step.note ? { note: step.note } : {}),
+            })),
+            ...(input.slaMinutes !== undefined ? { slaMinutes: input.slaMinutes } : {}),
+            ...(input.contextPack ? { contextPack: input.contextPack } : {}),
+            createdBy: input.createdBy,
+        };
+        if (existing) {
+            const updated = this.templates().update(existing.id, payload);
+            this.ctx.platformBus.emit(PlatformEvents.FlowTemplateChanged, { code: updated.code, action: 'updated' });
+            return updated;
+        }
+        const created = this.templates().insert({ id: newId('ftpl'), ...payload });
+        this.ctx.platformBus.emit(PlatformEvents.FlowTemplateChanged, { code: created.code, action: 'created' });
+        return created;
+    }
+    deleteTemplate(code) {
+        const template = this.templates().findOne((item) => item.code === code);
+        if (!template)
+            throw new Error(t('模板不存在：{code}', { code }));
+        this.templates().remove(template.id);
+        this.ctx.platformBus.emit(PlatformEvents.FlowTemplateChanged, { code, action: 'deleted' });
+        return { deleted: true };
+    }
+    listTemplates(filter = {}) {
+        return this.templates().all()
+            .filter((item) => (filter.sceneCode ? item.sceneCode === filter.sceneCode : true))
+            .sort((a, b) => a.code.localeCompare(b.code));
+    }
+    // -- TF 编排（3-1） -----------------------------------------------------------
+    validateStepDraft(steps) {
+        if (!Array.isArray(steps) || steps.length === 0)
+            throw new Error(t('事务流至少一个步骤（steps）'));
+        if (steps.length > 30)
+            throw new Error(t('事务流步骤过多（≤30）：编排请拆分阶段'));
+        const keys = new Set();
+        for (const step of steps) {
+            if (!step.key?.trim() || !/^[A-Za-z0-9._-]{1,40}$/.test(step.key))
+                throw new Error(t('步骤 key 非法：{key}（字母/数字/._-）', { key: step.key }));
+            if (keys.has(step.key))
+                throw new Error(t('步骤 key 重复：{key}', { key: step.key }));
+            keys.add(step.key);
+            if (!step.name?.trim())
+                throw new Error(t('步骤 {key} 缺少名称', { key: step.key }));
+            if (!['human', 'agent', 'gateway'].includes(step.actorType ?? ''))
+                throw new Error(t('步骤 {key} 的 actorType 非法（human/agent/gateway）', { key: step.key }));
+        }
+    }
+    /**
+     * 创建 TF：templateCode 实例化（模板库复制推广）或 steps 自由编排。
+     * 首步骤自动 running（startedAt 落时）；slaMinutes 同时折算 dueAt（3-3）。
+     * 返回带 contextPack（模板上下文包，供调用方注入）。
+     */
+    createFlow(input) {
+        if (!input.name?.trim())
+            throw new Error(t('事务流名称必填'));
+        let steps;
+        let template;
+        let slaMinutes = input.slaMinutes;
+        if (input.templateCode) {
+            template = this.templates().findOne((item) => item.code === input.templateCode);
+            if (!template)
+                throw new Error(t('事务流模板不存在：{code}（GET /api/flow/templates?sceneCode= 可查在库模板）', { code: input.templateCode }));
+            steps = template.steps;
+            if (slaMinutes === undefined && template.slaMinutes !== undefined)
+                slaMinutes = template.slaMinutes;
+        }
+        else {
+            steps = input.steps ?? [];
+        }
+        this.validateStepDraft(steps);
+        // C-07：入参或模板继承的 slaMinutes 都必须为正数（防出生即逾期）
+        if (slaMinutes !== undefined)
+            assertSlaMinutes(slaMinutes);
+        const now = new Date().toISOString();
+        const record = this.flows().insert({
+            id: newId('tf'),
+            code: `tf_${now.slice(0, 10).replace(/-/g, '')}_${newId('x').slice(-6)}`,
+            name: input.name.trim(),
+            ...(input.sceneCode ? { sceneCode: input.sceneCode } : {}),
+            ...(input.dept ? { dept: input.dept } : {}),
+            ...(input.orgId ? { orgId: input.orgId } : {}),
+            ...(template ? { templateCode: template.code } : {}),
+            steps: steps.map((step, index) => ({
+                key: step.key, name: step.name, actorType: step.actorType,
+                ...(step.assignee ? { assignee: step.assignee } : {}),
+                ...(step.note ? { note: step.note } : {}),
+                status: index === 0 ? 'running' : 'pending',
+                ...(index === 0 ? { startedAt: now } : {}),
+            })),
+            status: 'running',
+            ...(slaMinutes !== undefined ? { slaMinutes, dueAt: new Date(Date.now() + slaMinutes * 60_000).toISOString() } : {}),
+            createdBy: input.createdBy,
+        });
+        this.ctx.platformBus.emit(PlatformEvents.FlowCreated, {
+            flowId: record.id, code: record.code, name: record.name, dept: record.dept, sceneCode: record.sceneCode,
+            steps: record.steps.length, currentStep: record.steps[0]?.key, createdBy: input.createdBy,
+        });
+        return { ...record, ...(template?.contextPack ? { contextPack: template.contextPack } : {}) };
+    }
+    getFlow(idOrCode) {
+        return this.flows().get(idOrCode) ?? this.flows().findOne((item) => item.code === idOrCode);
+    }
+    listFlows(filter = {}) {
+        return this.flows().all()
+            .filter((item) => {
+            if (filter.sceneCode && item.sceneCode !== filter.sceneCode)
+                return false;
+            if (filter.dept && item.dept !== filter.dept)
+                return false;
+            if (filter.status && item.status !== filter.status)
+                return false;
+            if (filter.orgId && item.orgId !== filter.orgId)
+                return false;
+            return true;
+        })
+            .map((item) => ({ ...item, ...this.viewOf(item) }))
+            .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    }
+    /** 读取态视图（3-3/3-4）：进度 / SLA / 步骤时间轴（甘特数据源）。 */
+    viewOf(flow) {
+        const executable = flow.steps.filter((step) => step.status !== 'skipped');
+        const done = executable.filter((step) => step.status === 'done').length;
+        const progress = executable.length === 0 ? 0 : Math.round((done / executable.length) * 1000) / 10;
+        const elapsedMinutes = Math.floor((Date.now() - new Date(flow.createdAt).getTime()) / 60_000);
+        const breached = flow.status === 'running' && flow.dueAt !== undefined && flow.dueAt < new Date().toISOString();
+        return {
+            progress,
+            ...(flow.steps.find((step) => step.status === 'running')?.key ? { currentStep: flow.steps.find((step) => step.status === 'running').key } : {}),
+            elapsedMinutes,
+            slaBreached: breached,
+            overdueMinutes: breached ? elapsedMinutes - (flow.slaMinutes ?? 0) : 0,
+            ...(flow.stalledAt ? { stalled: true } : {}),
+        };
+    }
+    /**
+     * 步骤状态机（3-1）：pending→running→done/blocked/skipped；blocked→running（restart）；
+     * done 自动推进下一个 pending 步骤为 running。全链 done/skipped → TF completed。
+     * 每次变更 emit flow.step.updated；完成 emit flow.completed（面板 SSE 扇出）。
+     */
+    stepTransition(flowId, stepKey, action, actor, note) {
+        const rule = STEP_TRANSITIONS[action];
+        if (!rule)
+            throw new Error(t('未知步骤动作：{action}（{allowed}）', { action, allowed: FLOW_STEP_ACTIONS.join('/') }));
+        const collection = this.flows();
+        const flow = collection.get(flowId) ?? collection.findOne((item) => item.code === flowId);
+        if (!flow)
+            throw new Error(t('事务流不存在：{id}', { id: flowId }));
+        if (flow.status !== 'running')
+            throw new Error(t('事务流已结束（{status}），步骤不可流转', { status: flow.status }));
+        const index = flow.steps.findIndex((step) => step.key === stepKey);
+        if (index === -1)
+            throw new Error(t('步骤不存在：{key}', { key: stepKey }));
+        const step = flow.steps[index];
+        if (!rule.from.includes(step.status)) {
+            throw new Error(t('步骤 {key} 当前状态 {status} 不允许 {action}（允许自：{allowed}）', { key: stepKey, status: step.status, action, allowed: rule.from.join('/') }));
+        }
+        const now = new Date().toISOString();
+        const updatedStep = {
+            ...step,
+            status: rule.to,
+            actor,
+            ...(note !== undefined ? { note } : {}),
+            ...(step.startedAt ? {} : { startedAt: now }),
+            finishedAt: rule.to === 'done' || rule.to === 'skipped' ? now : undefined,
+        };
+        const steps = flow.steps.map((item) => (item.key === stepKey ? updatedStep : item));
+        let completed = false;
+        if (rule.to === 'done') {
+            const next = steps.find((item) => item.status === 'pending');
+            if (next) {
+                const nextIndex = steps.findIndex((item) => item.key === next.key);
+                steps[nextIndex] = { ...next, status: 'running', startedAt: now };
+            }
+        }
+        const allSettled = steps.every((item) => item.status === 'done' || item.status === 'skipped');
+        // C-06：running 态但 running 步=0（如 skip 掉唯一 running 步且仍有 pending 步）——流程停滞。
+        // 只落标记 + 告警事件，不自动重跑（真实化红线：推进必须显式调用）；恢复推进时清除标记。
+        const stalled = !allSettled && !steps.some((item) => item.status === 'running');
+        const updated = collection.update(flow.id, {
+            steps,
+            status: allSettled ? 'completed' : flow.status,
+            ...(allSettled ? { finishedAt: now } : {}),
+            ...(stalled && !flow.stalledAt ? { stalledAt: now } : {}),
+            ...(!stalled && flow.stalledAt ? { stalledAt: undefined } : {}),
+        });
+        this.ctx.platformBus.emit(PlatformEvents.FlowStepUpdated, {
+            flowId: flow.id, code: flow.code, dept: flow.dept, sceneCode: flow.sceneCode,
+            stepKey, action, to: rule.to, actor, note: note ?? '',
+            currentStep: steps.find((item) => item.status === 'running')?.key ?? '',
+        });
+        if (stalled) {
+            this.ctx.platformBus.emit(PlatformEvents.FlowStalled, {
+                flowId: flow.id, code: flow.code, name: flow.name, dept: flow.dept, sceneCode: flow.sceneCode,
+                stalledAt: now, reason: t('running 态但无 running 步骤（步骤 {key} → {to} 后无自动推进）', { key: stepKey, to: rule.to }),
+            });
+        }
+        if (allSettled) {
+            completed = true;
+            this.ctx.platformBus.emit(PlatformEvents.FlowCompleted, {
+                flowId: flow.id, code: flow.code, name: flow.name, dept: flow.dept, sceneCode: flow.sceneCode,
+                finishedAt: now, createdBy: flow.createdBy,
+            });
+        }
+        return { flow: { ...updated, ...this.viewOf(updated) }, completed };
+    }
+    cancelFlow(flowId, actor, note) {
+        const collection = this.flows();
+        const flow = collection.get(flowId) ?? collection.findOne((item) => item.code === flowId);
+        if (!flow)
+            throw new Error(t('事务流不存在：{id}', { id: flowId }));
+        if (flow.status !== 'running')
+            throw new Error(t('事务流已结束（{status}），不可取消', { status: flow.status }));
+        const now = new Date().toISOString();
+        const updated = collection.update(flow.id, { status: 'cancelled', finishedAt: now });
+        this.ctx.platformBus.emit(PlatformEvents.FlowStepUpdated, {
+            flowId: flow.id, code: flow.code, dept: flow.dept, sceneCode: flow.sceneCode,
+            stepKey: '*', action: 'cancel', to: 'cancelled', actor, note: note ?? '', currentStep: '',
+        });
+        return { ...updated, ...this.viewOf(updated) };
+    }
+}
+// ---------------------------------------------------------------------------
+// REST（/api/flow/*：guarded 自注册汇入 routeMatrix，鉴权依赖 console 中间件先行）
+// ---------------------------------------------------------------------------
+export function apply(ctx) {
+    ctx.plugin(FlowService);
+    const flow = new FlowService(ctx);
+    const http = ctx.httpServer;
+    // R5 收敛：caller/requirePermission/guarded/body/actorOf/changeLog 统一引 platform-core 共享实现（单点修复、单点审计）
+    const { caller, requirePermission, guarded, body, actorOf, changeLog } = createRestGate(ctx);
+    /**
+     * 场景级授权执行点（QA A-01）：checkScene 此前全平台唯一调用方是自查端点——
+     * 自查判 deny 实际动作仍 200。场景已配置策略时（判定非 default）本守卫强制裁决：
+     * deny / fail-closed（有策略无命中）一律 403 并落 audit.authz.denied；
+     * allow 放行；场景未配置策略回落角色 RBAC（存量口径不变）。机器主体暂不入场景域
+     * （权限点 RBAC 已覆盖），口径见 release-notes-2026-09-12。
+     */
+    const sceneGuard = (exchange, sceneCode, action) => {
+        if (!sceneCode?.trim())
+            return true;
+        const info = caller(exchange);
+        if (!info.userId)
+            return true;
+        const decision = ctx.iam.checkScene(info.userId, sceneCode, action);
+        if (decision.decision !== 'deny')
+            return true;
+        ctx.platformBus.emit('audit.authz.denied', {
+            actorId: info.userId, actorName: info.name, point: `scene:${sceneCode}#${action}`, path: exchange.path,
+        });
+        exchange.fail(403, 'FORBIDDEN', t('场景授权拒绝（{scene} · {action}）：{reason}', { scene: sceneCode, action, reason: decision.reason }));
+        return false;
+    };
+    // B1（2026-12-01）：变更审计改用共享 changeLog（本插件已注入 audit，缺审计时快速失败）。
+    // 此前这里自备了一个「audit 缺席即跳过」的 auditSafe，而 audit 并未注入——cordis 对未注入
+    // 服务的属性读取会抛错，可选链挡不住，异常被吞，事务流域的 change 审计从不落库。
+    // -- 模板库（3-2） ----------------------------------------------------------
+    guarded('GET', '/api/flow/templates', 'flow.read', (exchange) => ({
+        templates: flow.listTemplates({ ...(exchange.query.get('sceneCode') ? { sceneCode: exchange.query.get('sceneCode') } : {}) }),
+    }));
+    guarded('PUT', '/api/flow/templates', 'flow.admin', (exchange) => {
+        const input = body(exchange);
+        const template = flow.upsertTemplate({ ...input, createdBy: actorOf(exchange) });
+        changeLog(exchange, 'flow.template.upsert', 'flow_template', template.code, template.name, `${template.steps.length} 步`);
+        return template;
+    });
+    guarded('DELETE', '/api/flow/templates/:code', 'flow.admin', (exchange) => {
+        const result = flow.deleteTemplate(exchange.params['code']);
+        changeLog(exchange, 'flow.template.delete', 'flow_template', exchange.params['code'] ?? '', exchange.params['code'] ?? '');
+        return result;
+    });
+    // -- TF CRUD 与状态机（3-1/3-3/3-4） ------------------------------------------
+    guarded('GET', '/api/flow/flows', 'flow.read', (exchange) => ({
+        flows: flow.listFlows({
+            ...(exchange.query.get('sceneCode') ? { sceneCode: exchange.query.get('sceneCode') } : {}),
+            ...(exchange.query.get('dept') ? { dept: exchange.query.get('dept') } : {}),
+            ...(exchange.query.get('status') ? { status: exchange.query.get('status') } : {}),
+        }),
+    }));
+    guarded('POST', '/api/flow/flows', 'flow.write', (exchange) => {
+        const input = body(exchange);
+        const info = caller(exchange);
+        // QA A-01：场景执行点——入参场景或模板自带场景，存在策略即强制裁决（deny/fail-closed → 403）
+        const template = input.templateCode ? flow.templates().findOne((item) => item.code === input.templateCode) : undefined;
+        if (!sceneGuard(exchange, input.sceneCode ?? template?.sceneCode, 'flow.create'))
+            return;
+        const created = flow.createFlow({
+            ...input,
+            createdBy: actorOf(exchange),
+        });
+        // 与其余写路由同口径的变更审计（actor 取令牌身份；场景码随记录留痕）
+        ctx.audit.record({
+            type: 'change', actorType: info.kind === 'human' ? 'human' : 'machine', actorId: info.userId ?? info.principalId, actorName: info.name,
+            action: 'flow.create', resourceType: 'flow', resourceId: created.id, resourceName: created.name, result: 'ok',
+            detail: `steps=${created.steps.length}${input.templateCode ? ` 模板=${input.templateCode}` : ''}`,
+            ...(input.sceneCode ? { sceneCode: input.sceneCode } : {}),
+            ...(info.actChain.length > 0 ? { actChain: info.actChain } : {}),
+        });
+        return created;
+    });
+    guarded('GET', '/api/flow/flows/:id', 'flow.read', (exchange) => {
+        const record = flow.getFlow(exchange.params['id']);
+        if (!record) {
+            exchange.fail(404, 'NOT_FOUND', t('事务流不存在：{id}', { id: exchange.params['id'] ?? '' }));
+            return;
+        }
+        return { ...record, ...flow.viewOf(record) };
+    });
+    guarded('POST', '/api/flow/flows/:id/steps/:key/transition', 'flow.write', (exchange) => {
+        const input = body(exchange);
+        const action = input.action ?? 'complete';
+        // QA A-01：TF 挂场景时按场景策略裁决流转动作
+        const target = flow.getFlow(exchange.params['id']);
+        if (target && !sceneGuard(exchange, target.sceneCode, 'flow.step.transition'))
+            return;
+        const result = flow.stepTransition(exchange.params['id'], exchange.params['key'], action, actorOf(exchange), input.note);
+        changeLog(exchange, `flow.step.${action}`, 'flow', result.flow.id, result.flow.name, `${exchange.params['key']}→${STEP_TRANSITIONS[action].to}${input.note ? `（${input.note}）` : ''}`);
+        return result;
+    });
+    guarded('POST', '/api/flow/flows/:id/cancel', 'flow.write', (exchange) => {
+        const input = body(exchange);
+        // QA A-01：取消同样是场景内动作，按场景策略裁决
+        const target = flow.getFlow(exchange.params['id']);
+        if (target && !sceneGuard(exchange, target.sceneCode, 'flow.cancel'))
+            return;
+        const cancelled = flow.cancelFlow(exchange.params['id'], actorOf(exchange), input.note);
+        changeLog(exchange, 'flow.cancel', 'flow', cancelled.id, cancelled.name, input.note ?? '');
+        return cancelled;
+    });
+}
+export const name = 'flow-core';
+export const inject = ['httpServer', 'opsStorage', 'platformBus', 'iam', 'audit'];

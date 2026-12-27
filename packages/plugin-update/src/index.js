@@ -1,0 +1,751 @@
+import { Service } from '@deepseek-ai/cordis';
+import { PlatformEvents, defineTool, platformVersionInfo, readRootVersion, verifyEd25519, isValidEd25519PublicKeyBase64, } from "../../platform-core/src/index.js";
+import { t as translate } from "../../platform-i18n/src/index.js";
+import { readGitHead, runGit, runNpm } from "./git.js";
+const DEFAULT_REPO = '01men/ybkkasi';
+const DEFAULT_BRANCH = 'main';
+const DEFAULT_API_BASE = 'https://api.github.com';
+const DEFAULT_RAW_BASE = 'https://raw.githubusercontent.com';
+const MANUAL_CHECK_COOLDOWN_MS = 60_000;
+/** 构造后延迟初始化：等平台装载完（opsStorage 就绪）再种子状态与定时器。 */
+const BOOTSTRAP_DELAY_MS = 15_000;
+const AUTO_CHECK_TICK_MS = 60 * 60_000;
+/** 环境变量覆盖（自测 stub / 私有镜像部署用）：DSH_UPDATE_REPO / _BRANCH / _API_BASE / _RAW_BASE。 */
+export function resolveSource(config) {
+    return {
+        repo: process.env.DSH_UPDATE_REPO ?? config.repo ?? DEFAULT_REPO,
+        branch: process.env.DSH_UPDATE_BRANCH ?? config.branch ?? DEFAULT_BRANCH,
+        apiBase: (process.env.DSH_UPDATE_API_BASE ?? config.apiBase ?? DEFAULT_API_BASE).replace(/\/+$/, ''),
+        rawBase: (process.env.DSH_UPDATE_RAW_BASE ?? config.rawBase ?? DEFAULT_RAW_BASE).replace(/\/+$/, ''),
+        timeoutMs: Math.max(Number(config.timeoutMs) || 10_000, 2_000),
+    };
+}
+/**
+ * 远端版本号获取（导出供自测直测回退路径）：raw package.json 优先，失败回退
+ * GitHub contents API（base64 解码）。返回实际命中的来源（github-raw / github-api-contents）。
+ */
+export async function fetchUpstreamVersion(source, headers, signal) {
+    const rawUrl = `${source.rawBase}/${source.repo}/${source.branch}/package.json`;
+    try {
+        const res = await fetch(rawUrl, { headers, signal });
+        if (!res.ok)
+            throw new Error(`HTTP ${res.status}`);
+        const pkg = await res.json();
+        const version = String(pkg.version ?? '');
+        if (!version)
+            throw new Error(translate('远端 package.json 无 version 字段'));
+        return { version, via: 'github-raw' };
+    }
+    catch (rawError) {
+        const rawMessage = rawError instanceof Error ? rawError.message : String(rawError);
+        const apiUrl = `${source.apiBase}/repos/${source.repo}/contents/package.json?ref=${encodeURIComponent(source.branch)}`;
+        try {
+            const res = await fetch(apiUrl, { headers, signal });
+            if (!res.ok)
+                throw new Error(`HTTP ${res.status}`);
+            const data = await res.json();
+            if (data.encoding !== 'base64' || !data.content)
+                throw new Error(translate('contents 响应缺少 base64 内容'));
+            const pkg = JSON.parse(Buffer.from(data.content, 'base64').toString('utf8'));
+            const version = String(pkg.version ?? '');
+            if (!version)
+                throw new Error(translate('远端 package.json 无 version 字段'));
+            return { version, via: 'github-api-contents' };
+        }
+        catch (apiError) {
+            throw new Error(translate('raw {raw} / contents 回退 {message}', { raw: rawMessage, message: apiError instanceof Error ? apiError.message : String(apiError) }));
+        }
+    }
+}
+const STATE_ID = 'singleton';
+export function updateStateCollection(ctx) {
+    return ctx.opsStorage.collection('update:state');
+}
+function defaultState(autoCheck = true, intervalHours = 24) {
+    return {
+        autoCheck,
+        intervalHours,
+        lastCheckedAt: '',
+        lastError: '',
+        latest: null,
+        hasUpdate: false,
+        behindBy: 0,
+        recentCommits: [],
+        dismissedVersion: null,
+        announcedVersion: '',
+    };
+}
+export function ensureUpdateState(ctx, init) {
+    const collection = updateStateCollection(ctx);
+    const existing = collection.get(STATE_ID);
+    if (existing)
+        return existing;
+    const init0 = init ?? { autoCheck: true, intervalHours: 24 };
+    return collection.insert({ id: STATE_ID, ...defaultState(init0.autoCheck, init0.intervalHours) });
+}
+// ---------------------------------------------------------------------------
+// 版本比较（semver 主三段；非标准版本号返回 0——宁可漏报不可误报）
+// ---------------------------------------------------------------------------
+export function compareVersions(a, b) {
+    const parse = (value) => {
+        const match = /^v?(\d+)\.(\d+)\.(\d+)/.exec(value.trim());
+        return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : [];
+    };
+    const left = parse(a);
+    const right = parse(b);
+    if (!left.length || !right.length)
+        return 0;
+    for (let i = 0; i < 3; i++) {
+        if (left[i] > right[i])
+            return 1;
+        if (left[i] < right[i])
+            return -1;
+    }
+    return 0;
+}
+export class UpdateService extends Service {
+    static provide = 'update';
+    config0;
+    envAutoCheck;
+    source;
+    lastManualCheckAt = 0;
+    checking = false;
+    bootstrapped = false;
+    tickTimer;
+    constructor(ctx, config = {}) {
+        super(ctx, 'update');
+        this.config0 = config;
+        const envAuto = process.env.DSH_UPDATE_AUTO_CHECK;
+        this.envAutoCheck = envAuto === undefined ? undefined : (envAuto === 'on' || envAuto === 'true' || envAuto === '1');
+        this.source = resolveSource(config);
+        // 本 cordis 版本不驱动 Service.start 生命周期（对照 authn/mcp 均为构造期初始化）：
+        // 构造后短延迟完成一次 bootstrap（种子状态 + 启动定时器）；此后任意入口访问也会兜底触发。
+        setTimeout(() => {
+            try {
+                this.ensureBootstrapped();
+            }
+            catch { /* 平台仍在装载时静默，交由首次访问兜底 */ }
+        }, BOOTSTRAP_DELAY_MS);
+    }
+    /** 幂等初始化：种子持久化状态 + 启动自动检查定时器（仅执行一次）。 */
+    ensureBootstrapped() {
+        if (this.bootstrapped)
+            return;
+        this.bootstrapped = true;
+        const state = ensureUpdateState(this.ctx, {
+            autoCheck: this.envAutoCheck ?? this.config0.autoCheck ?? true,
+            intervalHours: clampIntervalHours(this.config0.intervalHours ?? 24),
+        });
+        this.tickTimer = setInterval(() => void this.maybeAutoCheck(), AUTO_CHECK_TICK_MS);
+        this.tickTimer.unref?.(); // OPT-P3-02
+        this.ctx.effect?.(() => () => {
+            if (this.tickTimer)
+                clearInterval(this.tickTimer);
+        });
+        if (!state.autoCheck) {
+            this.ctx.logger('update').info('自动更新检查已关闭（update:state.autoCheck=false），仅手动检查');
+        }
+        else {
+            // 启动首查：上次检查时间超出间隔（含从未检查）立即执行
+            void this.maybeAutoCheck();
+        }
+    }
+    state() {
+        this.ensureBootstrapped();
+        return ensureUpdateState(this.ctx);
+    }
+    serverVersion() {
+        return platformVersionInfo().version;
+    }
+    installMode() {
+        return platformVersionInfo().installMode;
+    }
+    /** 手动检查冷却剩余毫秒（防滥用 GitHub 限额）。 */
+    cooldownRemainingMs() {
+        return Math.max(0, MANUAL_CHECK_COOLDOWN_MS - (Date.now() - this.lastManualCheckAt));
+    }
+    status() {
+        const info = platformVersionInfo();
+        const state = this.state();
+        const head = info.installMode === 'source' ? readGitHead(info.rootDir) : null;
+        const latestVersion = state.latest?.version ?? '';
+        const versionAhead = latestVersion !== '' && compareVersions(latestVersion, info.version) > 0;
+        const commitsAhead = state.behindBy > 0;
+        const hasUpdate = versionAhead || commitsAhead;
+        return {
+            currentVersion: info.version,
+            installMode: info.installMode,
+            repo: this.source.repo,
+            branch: this.source.branch,
+            localCommit: head?.sha ?? '',
+            localBranch: head?.branch ?? (head ? '(detached)' : ''),
+            latest: state.latest,
+            hasUpdate,
+            updateKind: versionAhead ? 'version' : commitsAhead ? 'commits' : 'none',
+            behindBy: state.behindBy,
+            recentCommits: state.recentCommits,
+            lastCheckedAt: state.lastCheckedAt,
+            lastError: state.lastError,
+            autoCheck: state.autoCheck,
+            intervalHours: state.intervalHours,
+            dismissedVersion: state.dismissedVersion,
+            dismissed: hasUpdate && state.dismissedVersion === latestVersion && latestVersion !== '',
+            canApply: info.installMode === 'source',
+            nextCheckHint: state.autoCheck && state.intervalHours > 0
+                ? translate('自动检查每 {hours}h 一次', { hours: state.intervalHours })
+                : translate('自动检查已关闭，需手动检查'),
+            releaseKeyConfigured: Boolean((state.releasePublicKey ?? '').trim()),
+            requireSignedManifests: state.requireSignedManifests === true,
+        };
+    }
+    /** 立即执行一次上游检查（自动/手动共用；manual=true 记录手动冷却）。 */
+    async checkNow(options = {}) {
+        if (options.manual) {
+            const cooldown = this.cooldownRemainingMs();
+            if (cooldown > 0) {
+                // 协议键错误码由 REST 层判定（不再对译文做子串匹配）：附带 code 供路由精确映射 429
+                const error = new Error(translate('检查过于频繁，请 {seconds} 秒后再试', { seconds: Math.ceil(cooldown / 1000) }));
+                error.code = 'TOO_FREQUENT';
+                throw error;
+            }
+            this.lastManualCheckAt = Date.now();
+        }
+        if (this.checking)
+            throw new Error(translate('已有检查在进行中，请稍候'));
+        this.checking = true;
+        try {
+            const info = platformVersionInfo();
+            const head = info.installMode === 'source' ? readGitHead(info.rootDir) : null;
+            const headers = {
+                accept: 'application/vnd.github+json',
+                'user-agent': `dsh-ops-update-checker/${info.version}`,
+            };
+            const token = process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN;
+            if (token)
+                headers.authorization = `Bearer ${token}`;
+            const signal = AbortSignal.timeout(this.source.timeoutMs);
+            const sources = [];
+            let latestVersion = '';
+            let latestCommit = '';
+            let behindBy = 0;
+            let commits = [];
+            const errors = [];
+            // 1) 远端版本号（raw 优先；raw 不可达时回退 contents API——两个域名网络可达性常不一致，
+            //    2026-11-02 实测 raw 失败但 api.github.com 正常；两路都失败才记「版本获取失败」）
+            try {
+                const fetched = await fetchUpstreamVersion(this.source, headers, signal);
+                latestVersion = fetched.version;
+                sources.push(fetched.via);
+            }
+            catch (error) {
+                errors.push(translate('版本获取失败：{message}', { message: error instanceof Error ? error.message : String(error) }));
+            }
+            // 2) 提交差（GitHub compare API，仅源码形态且能定位本地 HEAD）
+            if (head?.sha) {
+                try {
+                    const apiUrl = `${this.source.apiBase}/repos/${this.source.repo}/compare/${head.sha}...${this.source.branch}`;
+                    const res = await fetch(apiUrl, { headers, signal });
+                    if (!res.ok)
+                        throw new Error(`HTTP ${res.status}`);
+                    const data = await res.json();
+                    behindBy = Math.max(0, Number(data.behind_by ?? 0));
+                    latestCommit = String(data.commits?.at(-1)?.sha ?? '');
+                    commits = (data.commits ?? []).slice(-10).reverse().map((item) => ({
+                        sha: String(item.sha ?? '').slice(0, 7),
+                        message: String(item.commit?.message ?? '').split('\n')[0] ?? '',
+                        date: String(item.commit?.author?.date ?? ''),
+                        author: String(item.commit?.author?.name ?? ''),
+                    }));
+                    sources.push('github-api');
+                }
+                catch (error) {
+                    errors.push(translate('提交对比失败：{message}', { message: error instanceof Error ? error.message : String(error) }));
+                }
+            }
+            if (sources.length === 0) {
+                const message = errors.join('；') || translate('无法访问上游（网络不可达或被限流）');
+                updateStateCollection(this.ctx).update(STATE_ID, { lastError: message });
+                throw new Error(message);
+            }
+            const prev = this.state();
+            const versionAhead = latestVersion !== '' && compareVersions(latestVersion, info.version) > 0;
+            const hasUpdate = versionAhead || behindBy > 0;
+            const checkedAt = new Date().toISOString();
+            const latest = {
+                version: latestVersion || prev.latest?.version || '',
+                commit: latestCommit || prev.latest?.commit || '',
+                checkedAt,
+                sources,
+            };
+            updateStateCollection(this.ctx).update(STATE_ID, {
+                lastCheckedAt: checkedAt,
+                lastError: errors.join('；'),
+                latest,
+                hasUpdate,
+                behindBy,
+                recentCommits: commits.length > 0 ? commits : prev.recentCommits,
+            });
+            // 新版本通知（同版本只广播一次；audit 插件订阅总线联动留痕）
+            if (hasUpdate && latest.version !== '' && latest.version !== prev.announcedVersion) {
+                updateStateCollection(this.ctx).update(STATE_ID, { announcedVersion: latest.version });
+                this.ctx.platformBus.emit(PlatformEvents.UpdateAvailable, {
+                    currentVersion: info.version,
+                    latestVersion: latest.version,
+                    behindBy,
+                    installMode: info.installMode,
+                });
+                this.ctx.logger('update').info(`发现上游新版本：${info.version} → ${latest.version}${behindBy > 0 ? `（落后 ${behindBy} 个提交）` : ''}`);
+            }
+            else if (!hasUpdate && prev.announcedVersion !== '') {
+                updateStateCollection(this.ctx).update(STATE_ID, { announcedVersion: '' });
+            }
+            return this.status();
+        }
+        finally {
+            this.checking = false;
+        }
+    }
+    maybeAutoCheck() {
+        try {
+            const state = this.state();
+            if (!state.autoCheck || state.intervalHours <= 0)
+                return;
+            const elapsed = state.lastCheckedAt ? Date.now() - new Date(state.lastCheckedAt).getTime() : Infinity;
+            if (elapsed < state.intervalHours * 3_600_000)
+                return;
+            void this.checkNow().catch((error) => {
+                this.ctx.logger('update').warn(`自动更新检查失败：${error instanceof Error ? error.message : String(error)}`);
+            });
+        }
+        catch { /* 状态异常不致命 */ }
+    }
+    /** OPT-P2-03：签名策略读取（默认关闭——仓库签署化 adoption 完成后经 settings 开启即全量强制）。 */
+    requireSignedCommits() {
+        try {
+            return updateStateCollection(this.ctx).get(STATE_ID)?.requireSignedCommits === true;
+        }
+        catch {
+            return false;
+        }
+    }
+    /** T5（M2）：发布清单强制策略（true=验签失败/缺失即拒绝升级，fail-closed）。 */
+    requireSignedManifests() {
+        try {
+            return updateStateCollection(this.ctx).get(STATE_ID)?.requireSignedManifests === true;
+        }
+        catch {
+            return false;
+        }
+    }
+    /**
+     * T5（M2）：按升级目标 commit 拉取发布清单并 Ed25519 验签（复用平台签名基建，与市场五面验签同源）。
+     * 未登记公钥 → checked=false（显式说明未启用，不算失败）；已登记时任何不通过都返回 verified=false，
+     * 由 applyUpdate 按requireSignedManifests 决定拒绝或告警放行（放行时 note 随结果上报，绝不静默）。
+     */
+    async verifyReleaseManifest(targetResolved) {
+        let publicKey = '';
+        try {
+            publicKey = (updateStateCollection(this.ctx).get(STATE_ID)?.releasePublicKey ?? '').trim();
+        }
+        catch { /* 状态未就绪按未配置 */ }
+        if (!publicKey) {
+            return { checked: false, verified: false, note: translate('未登记 releasePublicKey：发布清单验签未启用（生成密钥：node scripts/release-manifest.mjs --generate-key）') };
+        }
+        const url = `${this.source.rawBase}/${this.source.repo}/${targetResolved}/release-manifest.json`;
+        try {
+            const res = await fetch(url, {
+                headers: { accept: 'application/json', 'user-agent': `dsh-ops-update/${platformVersionInfo().version}` },
+                signal: AbortSignal.timeout(this.source.timeoutMs),
+            });
+            if (!res.ok)
+                return { checked: true, verified: false, note: translate('发布清单不可达（HTTP {status}）：{url}', { status: res.status, url }) };
+            const manifest = await res.json();
+            if (manifest.algorithm !== 'ed25519')
+                return { checked: true, verified: false, note: translate('清单签名算法异常：{algorithm}', { algorithm: String(manifest.algorithm) }) };
+            if (String(manifest.commit ?? '') !== targetResolved) {
+                return { checked: true, verified: false, note: translate('清单 commit {manifest} 与升级目标 {target} 不一致', { manifest: String(manifest.commit ?? '').slice(0, 12), target: targetResolved.slice(0, 12) }) };
+            }
+            const verified = verifyEd25519(publicKey, String(manifest.commit), String(manifest.signature ?? ''));
+            return { checked: true, verified, note: verified ? translate('发布清单验签通过（Ed25519）') : translate('发布清单签名与登记公钥不匹配') };
+        }
+        catch (error) {
+            return { checked: true, verified: false, note: translate('发布清单拉取失败：{message}', { message: error instanceof Error ? error.message : String(error) }) };
+        }
+    }
+    /**
+     * OPT-P2-03：一键回滚——git reset --hard 到最近一次 apply 登记的升级前 HEAD + npm install，
+     * 审计留痕 + platform.update.rolled_back 事件；需重启进程生效。无可回滚快照即拒绝。
+     */
+    async rollbackUpdate(options = {}) {
+        const info = platformVersionInfo();
+        if (info.installMode !== 'source')
+            return { ok: false, supported: false, notice: translate('bundle 形态请在宿主 dsh 侧回退插件版本') };
+        const state = updateStateCollection(this.ctx).get(STATE_ID);
+        const snapshot = state?.lastApplySnapshot;
+        if (!snapshot)
+            throw new Error(translate('无可回滚快照：本进程尚未执行过带 pin 的升级（OPT-P2-03）'));
+        const reason = (options.reason ?? '').trim();
+        if (!reason)
+            throw new Error(translate('回滚原因必填（留痕要求）'));
+        const actor = options.actor ?? { id: 'api', name: 'api' };
+        const from = info.version;
+        await runGit(info.rootDir, ['reset', '--hard', snapshot]);
+        let npmFailed = false;
+        let npmOutput = '';
+        try {
+            npmOutput = await runNpm(info.rootDir, ['install', '--no-audit', '--no-fund']);
+        }
+        catch (error) {
+            npmFailed = true;
+            npmOutput = error instanceof Error ? error.message : String(error);
+        }
+        const to = readRootVersion(info.rootDir);
+        updateStateCollection(this.ctx).update(STATE_ID, { lastApplySnapshot: '', lastApplyPin: '', lastApplyAt: new Date().toISOString() });
+        this.ctx.audit?.record({
+            type: 'change', actorType: 'human', actorId: actor.id, actorName: actor.name,
+            action: 'platform.update.rollback', resourceType: 'platform', resourceId: 'self', resourceName: '平台升级回滚',
+            result: npmFailed ? 'partial' : 'ok', detail: `${from} → ${to}（reset ${snapshot.slice(0, 12)}），原因：${reason}`,
+        });
+        this.ctx.platformBus.emit(PlatformEvents.UpdateRolledBack, { from, to, snapshot, reason, actor: actor.name, npmFailed });
+        return {
+            ok: !npmFailed,
+            supported: true,
+            from,
+            to,
+            rolledBackTo: snapshot,
+            npmFailed,
+            needRestart: true,
+            notice: npmFailed ? translate('代码已回退但依赖同步失败：请手动执行 npm install 后重启') : translate('已回退到升级前版本，请重启平台进程生效'),
+        };
+    }
+    setSettings(patch) {
+        const update = {};
+        if (typeof patch.autoCheck === 'boolean')
+            update.autoCheck = patch.autoCheck;
+        if (patch.intervalHours !== undefined) {
+            update.intervalHours = clampIntervalHours(Number(patch.intervalHours));
+        }
+        if (patch.dismissedVersion !== undefined) {
+            update.dismissedVersion = patch.dismissedVersion === null || patch.dismissedVersion === ''
+                ? null
+                : String(patch.dismissedVersion);
+        }
+        if (typeof patch.requireSignedCommits === 'boolean')
+            update.requireSignedCommits = patch.requireSignedCommits;
+        // T5（M2）：发布清单验签设置——公钥写入口格式校验（防呆：贴错内容升级时才炸不如登记时即拒）
+        if (patch.releasePublicKey !== undefined) {
+            const key = String(patch.releasePublicKey).trim();
+            if (key !== '' && !isValidEd25519PublicKeyBase64(key)) {
+                throw new Error(translate('releasePublicKey 格式非法：应为 Ed25519 SPKI DER base64（生成：node scripts/release-manifest.mjs --generate-key）'));
+            }
+            update.releasePublicKey = key;
+        }
+        if (typeof patch.requireSignedManifests === 'boolean') {
+            // fail-closed 防呆：强制验签不能在没有公钥的情况下单独开启（开启即拒绝一切升级）
+            if (patch.requireSignedManifests === true) {
+                const existing = update.releasePublicKey ?? updateStateCollection(this.ctx).get(STATE_ID)?.releasePublicKey ?? '';
+                if (!existing.trim())
+                    throw new Error(translate('开启 requireSignedManifests 前必须先登记 releasePublicKey'));
+            }
+            update.requireSignedManifests = patch.requireSignedManifests;
+        }
+        if (Object.keys(update).length > 0)
+            updateStateCollection(this.ctx).update(STATE_ID, update);
+        return this.status();
+    }
+    /**
+     * 一键升级（仅 source 形态）：
+     *   git pull --ff-only（脏工作区/分叉会安全失败而非强改）→ npm install → 提示重启。
+     * bundle 形态返回宿主侧升级指引（不支持进程内回写 dsh profile，安全边界）。
+     */
+    async applyUpdate(options = {}) {
+        const info = platformVersionInfo();
+        const status = this.status();
+        // OPT-P2-03：pin 强制——禁止裸拉上游最新（版本钉扎是可回滚与可审计的前提）
+        const pin = String(options.pin ?? '').trim();
+        if (info.installMode === 'source' && !options.dryRun && !pin) {
+            throw new Error(translate('必须显式 pin 升级目标（tag / commit / 分支名，如 v1.1.0），禁止裸拉 main 最新（OPT-P2-03）'));
+        }
+        let targetResolved = '';
+        let signatureVerified;
+        let signatureNote = '';
+        let manifestCheck;
+        if (info.installMode === 'source' && pin) {
+            try {
+                // E-05：fetch 只在正式执行路径发生（外呼 + 变更 .git）——dryRun 不外呼不落 .git，
+                // pin 解析/签名核验基于本地既有 refs（上次 fetch 的远端追踪引用与 tags）完成
+                if (!options.dryRun)
+                    await runGit(info.rootDir, ['fetch', 'origin', '--tags', '--prune']);
+                targetResolved = (await runGit(info.rootDir, ['rev-parse', '--verify', `${pin}^{commit}`])).trim();
+            }
+            catch (error) {
+                throw new Error(translate('pin 目标无法解析：{pin}（{message}）', { pin, message: error instanceof Error ? error.message.slice(0, 160) : String(error) }));
+            }
+            try {
+                await runGit(info.rootDir, ['verify-commit', targetResolved]);
+                signatureVerified = true;
+            }
+            catch (error) {
+                signatureVerified = false;
+                signatureNote = error instanceof Error ? error.message.split('\n')[0].slice(0, 160) : String(error);
+                if (this.requireSignedCommits()) {
+                    throw new Error(translate('目标提交签名校验未通过（requireSignedCommits=true，OPT-P2-03）：{note}', { note: signatureNote }));
+                }
+            }
+            // T5（M2）：发布清单验签（Ed25519）——登记 releasePublicKey 后启用；强制策略开启时任何不通过即拒绝
+            manifestCheck = await this.verifyReleaseManifest(targetResolved);
+            if (manifestCheck.checked && !manifestCheck.verified && this.requireSignedManifests()) {
+                throw new Error(translate('发布清单验签未通过（requireSignedManifests=true，T5）：{note}', { note: manifestCheck.note }));
+            }
+        }
+        const base = {
+            installMode: info.installMode,
+            currentVersion: info.version,
+            latestVersion: status.latest?.version ?? '',
+            behindBy: status.behindBy,
+        };
+        if (info.installMode !== 'source') {
+            return {
+                ...base,
+                ok: false,
+                supported: false,
+                instructions: [
+                    translate('本实例为 dsh 插件市场安装形态（bundle），升级请在宿主 dsh 侧执行：'),
+                    translate('  dsh plugin update github:{repo}    # 或重新安装：dsh plugin add github:{repo}', { repo: this.source.repo }),
+                    translate('完成后重启 dsh 宿主进程生效。'),
+                ].join('\n'),
+            };
+        }
+        if (options.dryRun) {
+            return {
+                ...base,
+                ok: true,
+                supported: true,
+                dryRun: true,
+                ...(pin ? { pin, targetResolved, signatureVerified, ...(signatureNote ? { signatureNote } : {}), ...(manifestCheck ? { manifestCheck } : {}) } : { pin: translate('（dryRun 未指定；正式执行必须 pin，OPT-P2-03）') }),
+                requireSignedCommits: this.requireSignedCommits(),
+                requireSignedManifests: this.requireSignedManifests(),
+                steps: [
+                    translate('git fetch origin --tags + verify-commit（签名核验）+ git merge --ff-only（目录 {dir}；脏工作区/分叉将安全失败）', { dir: info.rootDir }),
+                    translate('npm install（依赖同步，package-lock 有变化时生效）'),
+                    translate('重启平台进程（systemd / pm2 / 手动 node src/main.ts），新版本生效'),
+                ],
+                ...(status.behindBy > 0
+                    ? { incomingCommits: status.recentCommits.map((item) => `${item.sha} ${item.message}`) }
+                    : {}),
+            };
+        }
+        const reason = (options.reason ?? '').trim();
+        if (!reason)
+            throw new Error(translate('升级原因必填（留痕要求）'));
+        const actor = options.actor ?? { id: 'api', name: 'api' };
+        const from = info.version;
+        let gitOutput = '';
+        let npmOutput = '';
+        let npmFailed = false;
+        // OPT-P2-03：升级前 HEAD 快照——健康检查失败可一键回退（POST /api/update/rollback）
+        const rollbackTo = (await runGit(info.rootDir, ['rev-parse', 'HEAD'])).trim();
+        try {
+            gitOutput = await runGit(info.rootDir, ['merge', '--ff-only', targetResolved]);
+        }
+        catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            this.ctx.audit?.record({
+                type: 'change', actorType: 'human', actorId: actor.id, actorName: actor.name,
+                action: 'platform.update.apply', resourceType: 'platform', resourceId: 'self', resourceName: '平台升级',
+                result: 'failed', detail: `git pull 失败：${message.slice(0, 300)}`,
+            });
+            throw new Error(translate('git pull 失败（本地有未提交修改或分叉，请人工处理）：{message}', { message: message.slice(0, 300) }));
+        }
+        // QA E-01：merge 成功即登记回滚快照——此前 lastApplySnapshot 全仓无写入点，
+        // rollback 恒报「无可回滚快照」，一键回滚是死路；先于 npm install 落库，
+        // 即使依赖同步失败也保留回退锚点
+        updateStateCollection(this.ctx).update(STATE_ID, {
+            lastApplySnapshot: rollbackTo,
+            lastApplyPin: pin,
+            lastApplyAt: new Date().toISOString(),
+        });
+        try {
+            npmOutput = await runNpm(info.rootDir, ['install', '--no-audit', '--no-fund']);
+        }
+        catch (error) {
+            npmFailed = true;
+            npmOutput = error instanceof Error ? error.message : String(error);
+        }
+        const to = readRootVersion(info.rootDir);
+        this.ctx.audit?.record({
+            type: 'change', actorType: 'human', actorId: actor.id, actorName: actor.name,
+            action: 'platform.update.apply', resourceType: 'platform', resourceId: 'self', resourceName: '平台升级',
+            result: npmFailed ? 'partial' : 'ok',
+            detail: `${from} → ${to}，原因：${reason}${npmFailed ? '；npm install 失败需人工重试' : ''}`,
+        });
+        this.ctx.platformBus.emit(PlatformEvents.UpdateApplied, { from, to, reason, actor: actor.name, npmFailed });
+        this.ctx.logger('update').info(`平台升级完成：${from} → ${to}（请重启进程生效）`);
+        return {
+            ...base,
+            ok: !npmFailed,
+            supported: true,
+            from,
+            to,
+            pin,
+            targetResolved,
+            signatureVerified,
+            ...(signatureNote ? { signatureNote } : {}),
+            ...(manifestCheck ? { manifestCheck } : {}),
+            rollbackTo,
+            gitOutput: gitOutput.slice(0, 2000),
+            ...(npmOutput ? { npmOutput: npmOutput.slice(0, 2000) } : {}),
+            npmFailed,
+            needRestart: true,
+            notice: npmFailed
+                ? translate('代码已更新但依赖同步失败：请在本目录手动执行 npm install 后重启平台进程')
+                : translate('升级已拉取完成，请重启平台进程（systemd/pm2 或手动重启）后生效'),
+        };
+    }
+}
+function clampIntervalHours(value) {
+    return Math.min(Math.max(Math.floor(Number(value) || 0), 0), 24 * 30);
+}
+export const updateApi = {
+    name: 'update-api',
+    inject: ['httpServer', 'opsStorage', 'platformBus', 'update'],
+    apply(ctx) {
+        const http = ctx.httpServer;
+        const service = ctx.update;
+        const requirePermission = (exchange, point) => {
+            const info = exchange.principal;
+            const permissions = info?.permissions ?? [];
+            if (permissions.includes('*') || permissions.includes(point))
+                return true;
+            ctx.platformBus.emit('audit.authz.denied', {
+                actorId: info?.userId ?? info?.principalId ?? 'anonymous',
+                actorName: info?.name ?? 'anonymous',
+                point,
+                path: exchange.path,
+            });
+            exchange.fail(403, 'FORBIDDEN', translate('缺少权限点 {point}，请联系平台管理员', { point }), { permission: point });
+            return false;
+        };
+        const actorOf = (exchange) => {
+            const info = exchange.principal;
+            return { id: info?.userId ?? info?.principalId ?? 'api', name: info?.name ?? 'api' };
+        };
+        // 状态对全部已登录用户开放（顶栏更新横幅人人可见；不含敏感信息）
+        http.register('GET', '/api/update/status', (exchange) => {
+            exchange.ok(service.status());
+        }, { access: 'authenticated' });
+        http.register('POST', '/api/update/check', async (exchange) => {
+            if (!requirePermission(exchange, 'platform.update.read'))
+                return;
+            try {
+                exchange.ok(await service.checkNow({ manual: true }));
+            }
+            catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                // TOO_FREQUENT 由 checkNow 以 error.code 标注（避免对本地化后的译文做子串匹配）
+                if (error.code === 'TOO_FREQUENT') {
+                    exchange.fail(429, 'TOO_FREQUENT', message);
+                }
+                else {
+                    exchange.fail(502, 'UPSTREAM_ERROR', message);
+                }
+            }
+        }, { access: 'guarded', permission: 'platform.update.read' });
+        http.register('POST', '/api/update/settings', (exchange) => {
+            if (!requirePermission(exchange, 'platform.update.apply'))
+                return;
+            const input = (exchange.body ?? {});
+            try {
+                exchange.ok(service.setSettings(input));
+            }
+            catch (error) {
+                exchange.fail(400, 'BAD_REQUEST', error instanceof Error ? error.message : String(error));
+            }
+        }, { access: 'guarded', permission: 'platform.update.apply' });
+        http.register('POST', '/api/update/apply', async (exchange) => {
+            if (!requirePermission(exchange, 'platform.update.apply'))
+                return;
+            const input = (exchange.body ?? {});
+            try {
+                exchange.ok(await service.applyUpdate({ dryRun: input.dryRun === true, reason: input.reason, pin: input.pin, actor: actorOf(exchange) }));
+            }
+            catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                exchange.fail(400, 'APPLY_FAILED', message);
+            }
+        }, { access: 'guarded', permission: 'platform.update.apply' });
+        http.register('POST', '/api/update/rollback', async (exchange) => {
+            if (!requirePermission(exchange, 'platform.update.apply'))
+                return;
+            const input = (exchange.body ?? {});
+            try {
+                exchange.ok(await service.rollbackUpdate({ reason: input.reason, actor: actorOf(exchange) }));
+            }
+            catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                exchange.fail(400, 'ROLLBACK_FAILED', message);
+            }
+        }, { access: 'guarded', permission: 'platform.update.apply' });
+    },
+};
+// ---------------------------------------------------------------------------
+// Agent 工具（dsh 会话里自然语言即可检查/升级平台）
+// ---------------------------------------------------------------------------
+export const updateTools = {
+    name: 'update-tools',
+    inject: ['tools', 'opsStorage', 'platformBus', 'update'],
+    apply(ctx) {
+        const service = ctx.update;
+        const t = ctx.tools;
+        t.register(defineTool({
+            name: 'update_status',
+            description: '查看平台版本与上游更新状态：当前版本、安装形态（source=git 检出 / bundle=市场安装）、最新版本、是否落后及落后提交数、最近检查时间与自动检查设置。',
+            permission: 'platform.update.read',
+            parameters: {},
+            output: { type: 'object', additionalProperties: true },
+            async execute() {
+                return service.status();
+            },
+        }));
+        t.register(defineTool({
+            name: 'update_check',
+            description: '立即向上游仓库（GitHub）发起一次更新检查并返回最新状态（60 秒冷却）。发现新版本会广播平台事件并留审计记录。',
+            permission: 'platform.update.read',
+            parameters: {},
+            output: { type: 'object', additionalProperties: true },
+            async execute() {
+                return await service.checkNow({ manual: true });
+            },
+        }));
+        t.register(defineTool({
+            name: 'update_apply',
+            description: '执行平台升级（仅 source 安装形态）：git pull --ff-only + npm install，完成后需重启进程生效。dryRun=true 只预演不执行。bundle 形态返回宿主侧升级命令指引。reason 必填（永久留痕）。',
+            permission: 'platform.update.apply',
+            parameters: {
+                dryRun: { type: 'boolean', description: '预演模式：只返回将执行的步骤，不做任何变更' },
+                reason: { type: 'string', description: '升级原因（留痕要求，正式执行时必填）' },
+                pin: { type: 'string', description: '升级目标钉扎（tag/commit/分支，如 v1.1.0）；正式执行必填，禁止裸拉最新（OPT-P2-03）' },
+            },
+            output: { type: 'object', additionalProperties: true },
+            async execute(args) {
+                const dryRun = args.dryRun === true;
+                const reason = String(args.reason ?? '');
+                if (!dryRun && !reason.trim())
+                    throw new Error(translate('正式执行升级必须给出 reason（留痕要求）'));
+                return await service.applyUpdate({ dryRun, reason, pin: args.pin === undefined ? undefined : String(args.pin), actor: { id: 'tool:update_apply', name: 'dsh Agent' } });
+            },
+        }));
+    },
+};
+// ---------------------------------------------------------------------------
+// 插件入口
+// ---------------------------------------------------------------------------
+export const name = 'update';
+export const inject = ['httpServer', 'opsStorage', 'platformBus', 'tools', 'audit'];
+export function apply(ctx, config = {}) {
+    // 服务本体（定时自动检查随服务启动）
+    ctx.plugin(UpdateService, config);
+    // REST + Agent 工具（子插件经服务键 ctx.update 复用同一实例）
+    ctx.plugin(updateApi);
+    ctx.plugin(updateTools);
+}
