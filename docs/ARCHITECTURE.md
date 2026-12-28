@@ -83,7 +83,7 @@ data/
 ## 鉴权与权限模型
 
 - 全部 `/api/*` 路由经统一鉴权中间件 + RBAC；未匹配路由的匿名请求统一返回 401（不提供路由探测侧信道）。
-- 权限点集中登记（`packages/*/manifest/permissions.yaml`，静态 86 + 各插件启动期幂等补录 8 = 运行时目录 94 个），控制台/CLI/MCP 工具共用。
+- 权限点集中登记（`packages/*/manifest/permissions.yaml` 静态声明 + 各插件启动期幂等补录，运行时目录 97 个——以实例 `/api/iam/permissions` 实测为准，数字随版本变化不在本文档固定），控制台/CLI/MCP 工具共用。
 - 令牌：双轨身份（人 + 机器凭证）、受众（aud）收敛、on-behalf-of 链、refresh 轮转 + 重放防护；
   唯一性约束（如「一人一号」identityLinks）在 sqlite 后端下由引擎级唯一索引兜底。
 - 对外协议键保持 ASCII 不改写（中文释义见 `docs/协议键中文对照总表.md`）。
@@ -92,8 +92,9 @@ data/
 
 | 面 | 入口 | 说明 |
 | --- | --- | --- |
-| REST | `/api/*`（450 条去重路由） | 统一鉴权 + RBAC |
-| MCP | `/mcp`（86 个注册工具，全部声明最小权限 permission） | 平台即 MCP Server；dsh 宿主形态下工具对模型直接可见 |
+| REST | `/api/*`（523 条去重路由——以实例 `/api/platform/route-matrix` 实测为准） | 统一鉴权 + RBAC |
+| MCP | `/mcp`（111 个注册工具，全部声明最小权限 permission——以实例 `/mcp` tools/list 实测为准） | 平台即 MCP Server；dsh 宿主形态下工具对模型直接可见 |
+| OpenAI | `/v1/models` + `/v1/chat/completions`（自校验 Bearer + modelgw.invoke，fail-closed） | 模型网关 OpenAI 兼容面：dsh 等 agent 宿主把平台当 OpenAI 上游（非流式重组 / 流式 SSE 透传；`x-ybk-session` 会话归集进「数字员工 · dsh 会话」台账；dsh 挂载形态路径为 `/rq/v1/*`） |
 | CLI | `dshctl.mjs`（16 组命令） | 机器可读输出优先 |
 | A2A | `/api/agents/:slug/a2a`（JSON-RPC）+ `/.well-known/*`（签名卡发现，规范裸体）+ `/v1/a2a/*`（SSE） | 数字员工互调协作面（plugin-a2a，见 docs/a2a-uhp-implementation.md） |
 | UHP | `/v1/uhp`（能力发现免鉴权，规范裸体）+ `/v1/uhp/responses`（任务面，自校验 Bearer + uhp.invoke） | harness 统一执行驱动（plugin-uhp） |

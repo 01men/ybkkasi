@@ -144,6 +144,30 @@
    - 别名形态 POST /mcp/s/<服务ID> 等价（aud 恒按服务 slug 校验）；无 audience 的平台令牌
      也可直连（可调用面同样以权限组为准），但长期令牌不得写进客户端配置出域；
      可调用范围由管理员配置的 MCP 权限组决定，需要新工具授权时向我（管理员）申请。
+   - dsh 宿主接入（P0-2 组合拼缝，2026-12-28 起）：dsh 侧把数据面写进 mcp.json 即可，
+     配置片段由平台生成——`GET /api/mcp/services/<服务ID或slug>/dsh-config`（mcp.service.read）
+     或 CLI：`node cli/dshctl.mjs mcp dsh-config <服务ID或slug>`；返回的 mcpServers 条目
+     Authorization 为占位，令牌口径三选一：人类本人 PAT（POST /api/authn/mcp-tokens，默认 30 天）/
+     client-credentials 短时令牌（2h，到期重换）/ 4.6 第 1 步的委托令牌（≤1h，适合脚本短跑）。
+     请求可携带 x-ybk-session: <dsh 会话 id> 头（^[A-Za-z0-9._:-]{1,128}$，非法回 -32602
+     BAD_SESSION_HEADER），调用量按会话归集进「数字员工 · dsh 会话」台账
+     （GET /api/usage/dsh-sessions?days=30）。
+
+4.6a 模型网关 OpenAI 兼容面（dsh 模型桥上游，P0-1 组合拼缝，2026-12-28 起）：
+   dsh 等 agent 宿主可把平台模型网关当 OpenAI 上游：base_url 指向实例 /v1（dsh 挂载形态
+   为 /rq/v1）+ Bearer 平台令牌，调用即过平台治理链（鉴权 → 数据分级路由 → 预算熔断 → 计量）。
+   - GET /v1/models：OpenAI 目录裸形态（internal 分级 + online 过滤；自校验 Bearer，
+     scopes 须含 modelgw.invoke 或 *；错误体为 OpenAI 形态 {error:{message,type,code}}）。
+   - POST /v1/chat/completions：支持 model/messages/max_tokens/temperature/stream 子集，
+     其余顶层字段不生效并经 x-ybk-ignored-fields 响应头显式回执；非流式重组 OpenAI 响应
+     （usage 为实测值），流式 SSE 帧原样透传并恒带 stream_options.include_usage 请求上游。
+   - 可选头：x-ybk-data-class（public/internal/secret，缺省 internal；越级 403
+     DATA_CLASS_DENIED）、x-ybk-session（同 4.6，按会话归集）、x-ybk-org（external 机器
+     主体显式指定归口组织；human/agent 自动反查）。
+   - 计量口径（诚实边界）：上游回 usage 按实测 token 记 model:<slug>；流式上游不回 usage 的
+     调用记 platform:modelgw-stream（calls 单米）——token 未知不写 0。
+   - 令牌口径与 4.6 dsh 接入一致（PAT / client-credentials；aud 绑定的委托令牌会被
+     403 TOKEN_AUDIENCE_MISMATCH 拒绝，不得跨面串用）。
 
 4.7 资产获取与使用凭证提报（使用平台 skill / MCP 后必做，2026-10-31 起）：
    完整链路：登记（步骤1）→ 获取资产（=授权）→ 使用 → 逐次提报使用凭证。使用凭证是资产经营侧的

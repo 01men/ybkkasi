@@ -250,6 +250,31 @@ pnpm dsh web --patch /tmp/ops-overlay.yml
 
 源码模式下须确保本仓库的 `@deepseek-ai/cordis` 与 dsh 使用同一实例；会话卡片的浏览器代码如有改动，需要重新构建。不要让多个进程同时使用同一数据目录。运维手册见 `skills/dsh-ops-admin/SKILL.md`。
 
+### 3.1 让 dsh 会话被平台治理（模型桥 + 工具面 + 会话归集，2026-12-28 起）
+
+挂载只解决「控制台进 dsh」；本节把 dsh 会话里的**模型与工具调用**收进平台的权限/预算/计量链——
+这是「管理员管得住成员用什么」的落地路径。三步配方（详细协议见 [agent-onboarding.md §4.6/§4.6a](agent-onboarding.md)）：
+
+1. **模型桥**：dsh 模型配置 `base_url` 指向实例 `/v1`（挂载形态 `/rq/v1`），`api_key` 用个人接入令牌
+   （控制台「我的接入」签发 PAT，仅限本人，默认 30 天；机器实例用 client-credentials 2h 令牌）。
+   先 `GET /v1/models` 验证目录可见，再 `POST /v1/chat/completions`（流式/非流式均可）——
+   每次调用过平台的数据分级路由与预算熔断，token 实测入账。
+2. **工具面**：`node cli/dshctl.mjs mcp dsh-config <服务ID或slug>` 生成 mcp.json 片段粘进 dsh 的
+   MCP 配置（或在控制台 MCP 服务详情取）；tools/list 按调用方权限组过滤，tools/call 过网关链。
+3. **会话归集**：两端调用头带 `x-ybk-session: <dsh 会话 id>`，控制台「数字员工 · dsh 会话」页
+   （`GET /api/usage/dsh-sessions`）即按会话聚合调用量、tokens 与成本参考。
+
+验收（结构判据，任何实例照做应得同样结果）：
+
+```bash
+# 无令牌应 401（OpenAI 错误体 MISSING_API_KEY）
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:7300/v1/models
+# 带 PAT 应 200 且 object=list
+curl -s http://127.0.0.1:7300/v1/models -H "Authorization: Bearer <PAT>" | head -c 120
+# 会话归集：调用后台账出现 dsh-session:<id> 行（usage.read）
+curl -s "http://127.0.0.1:7300/api/usage/dsh-sessions?days=1" -H "Authorization: Bearer <PAT>"
+```
+
 ---
 
 ## 四、远程 dsh 接入（形态 C：插件市场安装 → 接入码 → 自动申请凭证）

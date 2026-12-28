@@ -2,7 +2,44 @@
 
 ## [Unreleased]
 
-（本节为空：自 v1.7.0 起的新变更在此累积）
+### P0 组合拼缝：让 dsh 会话被平台治理（2026-12-28）
+
+与同类团队 AI workspace 对比诊断的结论落地：治理面已对齐，最大杠杆是把「dsh 会话里的模型与
+MCP 调用」收进平台的权限/预算/计量链。本批三道缝一次焊上，新增 23 条断言（全量 2061 条）；
+REST 路由 521 → 523，落地页/加载屏/首页口径同步，`docs/ARCHITECTURE.md` 与 ja README 的
+陈旧数字一并收敛为「以实例实测为准」。
+
+- **P0-1 modelgw OpenAI 兼容面**（`packages/plugin-modelgw/src/openai-compat.ts` 新增）：
+  - `GET /v1/models`（OpenAI 目录裸形态）+ `POST /v1/chat/completions`（非流式重组响应 /
+    流式 SSE 帧原样透传）；dsh 模型桥 `base_url` 指向实例 `/v1`（挂载形态 `/rq/v1`）即把平台当
+    OpenAI 上游，调用过完整治理链（鉴权 → 数据分级路由 → 预算熔断 → 计量）——协议形态翻译在
+    openai-compat 一层，闸门逻辑零复制（非流式直调 `modelGateway.invoke`，流式新增
+    `invokeStream()` 同链实现）。
+  - 自校验 Bearer（先例 `/v1/uhp`）：scopes 须含 `modelgw.invoke`；aud 绑定的委托令牌按 P1-07
+    口径 403 拒绝；拒绝路径自带 `audit.authz.denied` 埋点；错误体为 OpenAI 形态。
+  - 支持字段子集（model/messages/max_tokens/temperature/stream），其余顶层字段经
+    `x-ybk-ignored-fields` 响应头显式回执（不静默吞，先例 UHP ignored_fields）。
+  - 计量诚实口径：流式恒带 `stream_options.include_usage` 请求上游；上游回 usage 按实测
+    token 记 `model:<slug>`，不回的记 `platform:modelgw-stream`（calls 单米）——token 未知
+    不写 0（假 0 会污染基于 0 的查询）。
+  - CORS blanket 从 `/api/*` 扩到 `/api/*` + `/v1/*`（同一 `corsAllowOrigins` 配置）。
+- **P0-2 MCP 数据面 dsh 接入**：`GET /api/mcp/services/:id/dsh-config`（mcp.service.read）生成
+  可粘进 dsh `mcp.json` 的片段（URL 经 externalBase 感知 /rq 挂载）+ PAT/client-credentials/
+  委托令牌三口径指引；CLI 新增 `dshctl mcp dsh-config <id或slug>`。顺手修 PAT mcpServers 配置
+  在 /rq 挂载形态下 URL 丢前缀的问题（authn.ts 补 externalBase，与 auth.ts webBase 同法）。
+- **P0-3 dsh 会话维度台账**：`x-ybk-session` 头（^[A-Za-z0-9._:-]{1,128}$，helper 单点收敛在
+  platform-core http.ts）→ usage `contextId=dsh-session:<id>`（与 A2A contextId 前缀命名空间
+  区分）；openai-compat 与 MCP 数据面（`InvokeCaller.contextId` additive 透传 → recordCall）
+  两侧生效；聚合面 `GET /api/usage/dsh-sessions`（usage.read）+ 控制台新页
+  「数字员工 · dsh 会话」（workforce.js，按会话聚合调用/tokens/成本/主体/资源，含接入配方卡）。
+- **诊断顺带发现（未修，仅记录）**：`resolveUnifiedPrincipal` 的 orgOf 按 `kind='user'` 分支匹配，
+  而 human 主体 kind='human'——人类主体的 unified.orgId 历史上从未解析成功，各消费面均自带
+  iam/resourceCore 反查兜底（uhp L941 先例）；openai-compat 沿用同款兜底，不动冻结面。
+- 文档：`docs/agent-onboarding.md` 新增 §4.6a（OpenAI 兼容面协议与令牌口径）与 §4.6 dsh 接入段；
+  `docs/deploy-enterprise.md` 新增 §3.1（三步配方 + 结构验收判据）；README 中/en/ja「接入 dsh」
+  各补治理路径说明；`docs/ARCHITECTURE.md` 接入面表新增 OpenAI 行、三处陈旧数字收敛为实测口径；
+  ja README §2.3 指标表去固定化（对齐 zh/en 政策）。
+
 
 ### dsh 插件挂载：入口预编译为 `.js`，`dsh plugin add` 装完即可挂（2026-12-27）
 

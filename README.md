@@ -141,6 +141,13 @@ AI 原生组织需要在五个方面重塑生产关系，平台在每一项下�
 
 挂载配置将控制台和 API 放在 dsh Web 服务的 `/rq` 前缀下。远程 dsh 也可通过一次性接入码连接已有平台，凭证与授权范围由管理员管理。接入和部署细节见[部署指南](docs/deploy-enterprise.md)。
 
+> **让 dsh 会话被平台治理（2026-12-28 起）**：dsh 的模型桥可把平台当 OpenAI 上游——
+> `base_url` 指向实例 `/v1`（挂载形态 `/rq/v1`）+ 个人接入令牌（PAT，仅限本人），调用即过
+> 平台的鉴权→数据分级→预算熔断→计量链；工具面用 `dshctl mcp dsh-config <服务ID或slug>`
+> 生成 `mcp.json` 片段接入 MCP 数据面。两端携带 `x-ybk-session: <dsh 会话 id>` 头，
+> 调用量按会话归集进控制台「数字员工 · dsh 会话」台账。配方见
+> [部署指南第三节](docs/deploy-enterprise.md)与 [Agent 接入指引 §4.6](docs/agent-onboarding.md)。
+
 ## 面向 Agent 和开发者
 
 | 入口 | 用途 |
