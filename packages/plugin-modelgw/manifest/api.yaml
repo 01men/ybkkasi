@@ -2,6 +2,9 @@
 plugin: dsh-plugin-modelgw
 base: /api
 endpoints:
+  # OpenAI 兼容面（P0-1 组合拼缝；/v1 非 /api 域，免控制台鉴权；自校验 Bearer + modelgw.invoke，fail-closed）
+  - GET /v1/models（OpenAI 目录裸形态：internal 分级 + online 过滤）
+  - POST /v1/chat/completions（OpenAI 兼容：非流式重组响应 / 流式 SSE 透传；x-ybk-session 会话归集，x-ybk-ignored-fields 回执）
   - # REST 面由 console 聚合暴露（见 console 清单 modelgw.* 各条）；工具面如下
 tools:
   - model_list

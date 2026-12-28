@@ -31,6 +31,7 @@ import {
 } from '../../platform-core/src/index.ts'
 import { t } from '../../platform-i18n/src/index.ts'
 import * as modelgwTools from './tools.ts'
+import * as modelgwOpenaiCompat from './openai-compat.ts'
 
 // ---------------------------------------------------------------------------
 // 数据模型
@@ -100,6 +101,12 @@ export interface ModelInvokeInput {
    * 授权事实（permit/任用/租约/预算）一律由 workforce 侧服务端回查，本字段不作授权依据。
    */
   work?: ModelWorkRef
+  /**
+   * 会话/协作链归集 ID（P0-1 组合拼缝，additive）：dsh 等外部宿主经 x-ybk-session 头传入，
+   * 落 usage 事件 contextId 列（dsh-session:<id> 前缀命名空间，与 A2A contextId 区分）——
+   * 供「数字员工 · dsh 会话」台账按会话聚合调用与成本；非会话调用不下发该键。
+   */
+  contextId?: string
 }
 
 /** 模型调用的工作引用索引（与 WorkRefIndex 的模型侧子集对齐）。 */
@@ -729,20 +736,7 @@ export class ModelGatewayService extends Service {
     const content = payload.choices?.[0]?.message?.content ?? ''
     const inputTokens = payload.usage?.prompt_tokens ?? 0
     const outputTokens = payload.usage?.completion_tokens ?? 0
-
-    // #14（2026-10-29）组合计价：input/output 分别按价格簿费率折算（调用时点读取，价格簿仍是
-    // 唯一调价面；行明细原样进 usage 快照 rate.line_items，对账可复算）。费率未登记的行不入列
-    //（usage 侧回落价格簿单米口径；主条目缺失时 record 照旧响亮拒绝）。
-    const outputPrice = this.ctx.usage.priceOfResource(`model:${model.slug}`)
-    const inputPrice = this.ctx.usage.priceOfResource(`model:${model.slug}:input`)
-    const costLineItems = [
-      ...(outputPrice && outputPrice.cost_cents_per_unit > 0 && outputTokens > 0
-        ? [{ meter_key: 'output_tokens', value: outputTokens, cost_cents_per_unit: outputPrice.cost_cents_per_unit, units_per_step: outputPrice.units_per_step }]
-        : []),
-      ...(inputPrice && inputPrice.cost_cents_per_unit > 0 && inputTokens > 0
-        ? [{ meter_key: 'input_tokens', value: inputTokens, cost_cents_per_unit: inputPrice.cost_cents_per_unit, units_per_step: inputPrice.units_per_step }]
-        : []),
-    ]
+    const costLineItems = this.priceLineItems(model, inputTokens, outputTokens)
 
     // 计量：input/output tokens 实测值（先计量后返回）；零价快照入账（charge=0），
     // cost 按内部成本参考折算，供成本穿透报表
@@ -761,6 +755,8 @@ export class ModelGatewayService extends Service {
       // 工作关联（D11/V23/V27 additive）：受管调用时把 workforce 调用 ID 作为统一 trace 附加——
       // 幂等键 modelgw:<mi> 与历史键 model:<slug> 照旧不改；usage 侧未识别的关联字段由组7增量承接
       ...(input.work?.invocationId ? { trace_id: input.work.invocationId } : {}),
+      // 会话维度归集（P0-1 additive）：dsh 会话调用按 contextId 落账（dsh-session:<id>）
+      ...(input.contextId ? { contextId: input.contextId } : {}),
     })
 
     return {
@@ -771,6 +767,173 @@ export class ModelGatewayService extends Service {
       outputTokens,
       costCents: event.pricing.cost_cents,
       // usage 事件回执（additive）：供工作调用账本对账关联（只关联，不重复登记消费）
+      usageEventId: event.event_id,
+    }
+  }
+
+  /**
+   * #14（2026-10-29）组合计价：input/output 分别按价格簿费率折算（调用时点读取，价格簿仍是
+   * 唯一调价面；行明细原样进 usage 快照 rate.line_items，对账可复算）。费率未登记的行不入列
+   *（usage 侧回落价格簿单米口径；主条目缺失时 record 照旧响亮拒绝）。
+   * 非流式（invokeOnce）与流式（invokeStreamOnce）共用同一折算口径（P0-1 抽出为单点助手）。
+   */
+  private priceLineItems(model: ModelRecord, inputTokens: number, outputTokens: number): Array<{ meter_key: string; value: number; cost_cents_per_unit: number; units_per_step: number }> {
+    const outputPrice = this.ctx.usage.priceOfResource(`model:${model.slug}`)
+    const inputPrice = this.ctx.usage.priceOfResource(`model:${model.slug}:input`)
+    return [
+      ...(outputPrice && outputPrice.cost_cents_per_unit > 0 && outputTokens > 0
+        ? [{ meter_key: 'output_tokens', value: outputTokens, cost_cents_per_unit: outputPrice.cost_cents_per_unit, units_per_step: outputPrice.units_per_step }]
+        : []),
+      ...(inputPrice && inputPrice.cost_cents_per_unit > 0 && inputTokens > 0
+        ? [{ meter_key: 'input_tokens', value: inputTokens, cost_cents_per_unit: inputPrice.cost_cents_per_unit, units_per_step: inputPrice.units_per_step }]
+        : []),
+    ]
+  }
+
+  /**
+   * OpenAI 兼容流式调用（P0-1 组合拼缝，2026-12-28）：与 invoke() 同一条治理链
+   * （工作级闸门 → 渠道分级 → 预算熔断 → 计量），差别仅在传输形态——
+   * 上游 SSE 帧经 sink 逐帧透传（原样字节，最大化客户端兼容），结束后按实测 usage 计量。
+   *
+   * 计量口径（真实化红线）：请求恒带 stream_options.include_usage=true；
+   * 上游在末帧回 usage 则按实测 token 数计量（model:<slug>）；上游不回 usage 的，
+   * 记 platform:modelgw-stream（calls 单米）——token 未知不写 0（假 0 污染基于 0 的查询）。
+   *
+   * 超时：流式整体上限 STREAM_TIMEOUT_MS（默认 300s，MODELGW_STREAM_TIMEOUT_MS 可调，
+   * 上限 600s 与 MCP callTimeoutMs 同帽）——流式没有「单轮 30s」语义，但必须有硬帽防挂死。
+   */
+  async invokeStream(
+    input: ModelInvokeInput,
+    sink: (frame: string) => void,
+  ): Promise<{ ok: true; model: string; inputTokens: number | null; outputTokens: number | null; costCents: number; usageEventId: string }> {
+    // 治理链与 invoke() 完全一致（两处闸门取交集，§9.5）：受管判定 → 有效密级 → 渠道校验 → 分级 → 预算
+    const work = await this.gateManagedModelCall(input.caller, input.model, input.work)
+    const effectiveInput = work
+      ? { ...input, dataClass: this.effectiveManagedDataClass(input.dataClass, work.dataClass) }
+      : input
+    const model = this.models().findOne((item) => item.slug === effectiveInput.model)
+    if (!model) throw new Error(t('模型不存在：{slug}（请先在模型目录登记）', { slug: effectiveInput.model }))
+    if (model.status !== 'online') throw new Error(t('模型已下线：{slug}', { slug: model.slug }))
+    if (!model.endpoint) throw new Error(t('模型 {slug} 未配置 endpoint，拒绝调用（不生成假 completion）', { slug: model.slug }))
+    this.assertDataClassAllowed(model, effectiveInput.dataClass)
+    try {
+      this.enforceBudget(effectiveInput)
+    } catch (error) {
+      this.recordTelemetry({ model: model.slug, ok: false, latencyMs: 0, outputTokens: 0, error: t('预算熔断：{message}', { message: error instanceof Error ? error.message : String(error) }) })
+      throw error
+    }
+    return this.invokeStreamOnce(model, effectiveInput, sink)
+  }
+
+  /** 流式单渠道执行：SSE 帧透传 + 末帧 usage 实测计量（口径见 invokeStream 头注）。 */
+  private async invokeStreamOnce(
+    model: ModelRecord,
+    input: ModelInvokeInput,
+    sink: (frame: string) => void,
+  ): Promise<{ ok: true; model: string; inputTokens: number | null; outputTokens: number | null; costCents: number; usageEventId: string }> {
+    // #17 同款 fail-fast：组织归属先于上游调用校验（先花钱后报错且成本未入账，不可接受）
+    if (!input.orgId?.trim()) {
+      throw new Error(t('模型调用缺少组织归属（orgId 必填）：调用方须解析主体/部门/平台根组织后重试（#17 fail-fast）'))
+    }
+    const apiKey = model.apiKey.startsWith('env:') ? (process.env[model.apiKey.slice(4)] ?? '') : model.apiKey
+    const timeoutMs = Math.min(Math.max(Number(process.env.MODELGW_STREAM_TIMEOUT_MS ?? 300_000) || 300_000, 1_000), 600_000)
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    const startedAt = Date.now()
+    let usage: { prompt_tokens?: number; completion_tokens?: number } | undefined
+    try {
+      const response = await fetch(`${model.endpoint.replace(/\/$/, '')}/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', ...(apiKey ? { authorization: `Bearer ${apiKey}` } : {}) },
+        body: JSON.stringify({
+          model: model.slug,
+          messages: input.messages,
+          ...(input.maxTokens !== undefined ? { max_tokens: input.maxTokens } : {}),
+          ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+          stream: true,
+          stream_options: { include_usage: true },
+        }),
+        signal: controller.signal,
+      })
+      if (!response.ok) {
+        const text = (await response.text()).slice(0, 300)
+        const error = new Error(t('模型上游 HTTP {status}：{text}', { status: response.status, text })) as ModelInvokeError
+        error.status = response.status
+        error.kind = 'http'
+        throw error
+      }
+      if (!response.body) {
+        const error = new Error(t('模型上游未返回流式响应体')) as ModelInvokeError
+        error.kind = 'network'
+        throw error
+      }
+      // SSE 帧边界切分：按空行（\n\n）分帧原样透传；帧内 data: 行尝试解析 usage（OpenAI 惯例
+      // 末帧 choices=[] 且带 usage；不依赖该形态，任何帧里出现 usage 都捕获一次）。
+      let buffer = ''
+      for await (const chunk of response.body as AsyncIterable<Uint8Array>) {
+        buffer += Buffer.from(chunk).toString('utf8')
+        let boundary = buffer.indexOf('\n\n')
+        while (boundary !== -1) {
+          const frame = buffer.slice(0, boundary + 2)
+          buffer = buffer.slice(boundary + 2)
+          for (const line of frame.split('\n')) {
+            if (!line.startsWith('data:')) continue
+            const data = line.slice(5).trim()
+            if (data === '' || data === '[DONE]') continue
+            try {
+              const parsed = JSON.parse(data) as { usage?: { prompt_tokens?: number; completion_tokens?: number } }
+              if (parsed.usage) usage = parsed.usage
+            } catch { /* 非 JSON 数据帧原样透传，不因解析失败中断流 */ }
+          }
+          sink(frame)
+          boundary = buffer.indexOf('\n\n')
+        }
+      }
+      // 尾包不足一整帧（上游异常截断）：原样冲刷，不吞字节
+      if (buffer !== '') sink(buffer)
+    } catch (error) {
+      this.recordTelemetry({
+        model: model.slug, ok: false, latencyMs: Date.now() - startedAt, outputTokens: usage?.completion_tokens ?? 0,
+        error: error instanceof Error ? (error.name === 'AbortError' ? t('模型流式调用超时（{ms}ms）', { ms: timeoutMs }) : error.message) : String(error),
+      })
+      throw error
+    } finally {
+      clearTimeout(timer)
+    }
+
+    // 计量（真实化红线）：上游回了 usage 按实测记 model:<slug>（input/output 双米）；
+    // 没回 usage 的流式调用改记 platform:modelgw-stream（calls 单米，platform:* 价格簿计价键
+    // 恰为 calls、零费率）——token 未知绝不往模型账上写 0（假 0 会污染所有基于 0 的查询，
+    // 与「未定价显式标注而非记零」同口径；该调用在台账如实呈现为「发生但量未知」）
+    const inputTokens = usage?.prompt_tokens
+    const outputTokens = usage?.completion_tokens
+    const tokensKnown = inputTokens !== undefined || outputTokens !== undefined
+    const costLineItems = tokensKnown ? this.priceLineItems(model, inputTokens ?? 0, outputTokens ?? 0) : []
+    const event = this.ctx.usage.record({
+      org: input.orgId,
+      subject: input.subject,
+      principal: `org:${input.orgId}`,
+      resource: tokensKnown ? `model:${model.slug}` : 'platform:modelgw-stream',
+      ...(input.tenantId !== undefined ? { tenant_id: input.tenantId } : {}),
+      meters: tokensKnown
+        ? [
+          { key: 'input_tokens', value: inputTokens ?? 0, unit: 'token' },
+          { key: 'output_tokens', value: outputTokens ?? 0, unit: 'token' },
+        ]
+        : [{ key: 'calls', value: 1, unit: 'call' }],
+      ...(costLineItems.length > 0 ? { costLineItems } : {}),
+      idempotency_key: `modelgw:${newId('mi')}`,
+      ...(input.work?.invocationId ? { trace_id: input.work.invocationId } : {}),
+      ...(input.contextId ? { contextId: input.contextId } : {}),
+    })
+    this.recordTelemetry({ model: model.slug, ok: true, latencyMs: Date.now() - startedAt, outputTokens: outputTokens ?? 0 })
+
+    return {
+      ok: true,
+      model: model.slug,
+      inputTokens: inputTokens ?? null,
+      outputTokens: outputTokens ?? null,
+      costCents: event.pricing.cost_cents,
       usageEventId: event.event_id,
     }
   }
@@ -792,4 +955,7 @@ export const inject = ['opsStorage', 'usage', 'platformBus', 'workforcePolicy']
 export function apply(ctx: Context) {
   ctx.plugin(ModelGatewayService)
   ctx.plugin(modelgwTools)
+  // OpenAI 兼容面（P0-1 组合拼缝）：/v1/models + /v1/chat/completions（自校验 Bearer），
+  // 供 dsh 等 agent 宿主把平台当 OpenAI 上游（详见 openai-compat.ts 头注）
+  ctx.plugin(modelgwOpenaiCompat)
 }

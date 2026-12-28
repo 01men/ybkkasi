@@ -53,8 +53,8 @@
   "该 Agent 已签发 SSO 客户端（{clientId}），请直接管理或先禁用后重新签发": "This Agent already has an SSO client ({clientId}); manage it directly, or disable it before re-issuing",
   "该 Agent 尚未签发 SSO 客户端": "This Agent has no SSO client issued yet",
   "上线门禁：Agent 上线前必须完成身份纳管——请在「Agent 本体 → 详情 → SSO 配置」签发 OIDC 客户端（当前 AGENT_SSO_ENFORCE=oidc）": "Go-live gate: the Agent must complete identity onboarding before going live — issue an OIDC client under \"Agent Registry → Details → SSO settings\" (current AGENT_SSO_ENFORCE=oidc)",
-"上线门禁：Agent 上线前必须完成身份纳管——签发 OIDC 客户端、登记交互界面地址 entryUrl（免登通道），或声明无交互界面（headless，纯后台执行）后重试": "Go-live gate: the Agent must complete identity onboarding before going live — issue an OIDC client, register the UI entry URL (entryUrl, passwordless channel), or declare headless (no UI, pure background) and retry",
-"上线门禁：headless（无交互界面）声明要求 Agent 已颁发机器身份凭证（当前未颁发）——请先颁发凭证再重试": "Go-live gate: a headless (no UI) declaration requires the Agent to hold an issued machine credential (none found) — issue the credential first and retry",
+  "上线门禁：Agent 上线前必须完成身份纳管——签发 OIDC 客户端、登记交互界面地址 entryUrl（免登通道），或声明无交互界面（headless，纯后台执行）后重试": "Go-live gate: the Agent must complete identity onboarding before going live — issue an OIDC client, register the UI entry URL (entryUrl, passwordless channel), or declare headless (no UI, pure background) and retry",
+  "上线门禁：headless（无交互界面）声明要求 Agent 已颁发机器身份凭证（当前未颁发）——请先颁发凭证再重试": "Go-live gate: a headless (no UI) declaration requires the Agent to hold an issued machine credential (none found) — issue the credential first and retry",
   "上线条件不满足：{errors}": "Go-live conditions not met: {errors}",
   "Agent 上线：{name}": "Agent go-live: {name}",
   "下线必须填写原因（护栏要求）": "A reason is required to take an Agent offline (guardrail)",
@@ -285,5 +285,16 @@
   "工具句柄无法解析到已登记资源": "The tool handle cannot be resolved to a registered resource",
   "工具风险未登记生效，写能力须先经风险登记审批（V11）": "Tool risk is not registered; write capability requires risk-registration approval first (V11)",
   "数字员工域对本组织处于灰度关闭": "The workforce domain is canary-disabled for this organization",
-  "工作策略执行异常（fail-closed）": "Work policy execution error (fail-closed)"
+  "工作策略执行异常（fail-closed）": "Work policy execution error (fail-closed)",
+  "缺少 Bearer 令牌（OpenAI 兼容面要求平台令牌）": "Missing Bearer token (the OpenAI-compatible endpoint requires a platform token)",
+  "缺少权限点 modelgw.invoke": "Missing permission modelgw.invoke",
+  "缺少权限点 modelgw.invoke（模型网关调用）": "Missing permission modelgw.invoke (model gateway invocation)",
+  "该令牌绑定了专用受众（{aud}），不能用于 OpenAI 兼容面；请使用登录会话/PAT 或 client-credentials 令牌": "This token is bound to a dedicated audience ({aud}) and cannot be used on the OpenAI-compatible endpoint; use a login session/PAT or a client-credentials token",
+  "委托令牌受众不匹配（{aud}）": "Delegated token audience mismatch ({aud})",
+  "缺少 model 字段（OpenAI 兼容面按模型 slug 路由）": "Missing model field (the OpenAI-compatible endpoint routes by model slug)",
+  "messages 必填（非空数组，逐条含 role 字符串）": "messages is required (non-empty array, each item with a role string)",
+  "x-ybk-data-class 仅接受 public/internal/secret": "x-ybk-data-class only accepts public/internal/secret",
+  "调用者无可归属组织，且平台无根组织——请配置 x-ybk-org 或为调用主体登记组织归属": "Caller has no organization and the platform has no root org — set x-ybk-org or register an organization for the caller",
+  "模型上游未返回流式响应体": "Model upstream returned no streaming body",
+  "模型流式调用超时（{ms}ms）": "Model streaming call timed out ({ms}ms)"
 }

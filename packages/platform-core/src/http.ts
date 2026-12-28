@@ -30,6 +30,28 @@ export interface HttpExchange {
 export type HttpHandler = (exchange: HttpExchange) => void | Promise<void>
 export type HttpMiddleware = (exchange: HttpExchange) => boolean | void | Promise<boolean | void>
 
+// -- dsh 会话归集头（P0-1/P0-3 组合拼缝，2026-12-28） ------------------------------------
+// openai-compat（/v1/chat/completions）与 MCP 数据面（/mcp/services/*）两侧共用的
+// 格式约束与命名空间：x-ybk-session 头 → usage contextId=dsh-session:<id>（与 A2A
+// contextId 前缀区分），供「数字员工 · dsh 会话」台账按会话聚合调用与成本。
+
+/** dsh 会话归集头名。 */
+export const SESSION_HEADER = 'x-ybk-session'
+/** usage contextId 的会话命名空间前缀。 */
+export const SESSION_CONTEXT_PREFIX = 'dsh-session:'
+const SESSION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/
+
+/** 校验并归一化 x-ybk-session 头：合法返回 dsh-session:<id>，缺省 undefined，非法抛错（调用方回 400）。 */
+export function sessionContextOf(headerValue: string | string[] | undefined): string | undefined {
+  const raw = Array.isArray(headerValue) ? headerValue[0] : headerValue
+  const value = String(raw ?? '').trim()
+  if (value === '') return undefined
+  if (!SESSION_ID_PATTERN.test(value)) {
+    throw new Error(t('会话标识格式非法（{header} 须匹配 {pattern}）', { header: SESSION_HEADER, pattern: SESSION_ID_PATTERN.source }))
+  }
+  return `${SESSION_CONTEXT_PREFIX}${value}`
+}
+
 /**
  * 路由鉴权 profile（QA 2026-09-08 T-01 教训的平台加固，交接清单 H5）：
  * /api/* 端点注册时必须显式声明，使 RBAC 断言网可枚举全部端点——
@@ -504,7 +526,10 @@ export class HttpServerService extends Service {
     const blanketCorsExempt = url.pathname.startsWith('/api/portal/')
       || url.pathname.startsWith('/api/authn/oidc/')
       || (this.corsAllowOrigins.includes('*') && url.pathname.startsWith('/api/auth/'))
-    const blanketCorsPath = url.pathname.startsWith('/api/') && !blanketCorsExempt
+    // P0-1（2026-12-28）：OpenAI 兼容面 /v1/*（modelgw）并入 blanket——dsh web 等 agent 宿主
+    // 的前端从浏览器直连平台网关（跨域 fetch），与 /api 数据面同一 corsAllowOrigins 配置、
+    // 同一预检语义；/v1 无令牌铸造端点，不存在 /api/auth 类豁免面
+    const blanketCorsPath = (url.pathname.startsWith('/api/') && !blanketCorsExempt) || url.pathname.startsWith('/v1/')
     const allowOrigin = blanketCorsPath ? corsAllowOriginFor(this.corsAllowOrigins, req.headers.origin) : undefined
     if (allowOrigin) {
       res.setHeader('access-control-allow-origin', allowOrigin)

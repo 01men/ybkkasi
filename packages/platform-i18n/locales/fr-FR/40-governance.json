@@ -285,5 +285,16 @@
   "工具句柄无法解析到已登记资源": "Le handle d'outil ne peut pas être résolu vers une ressource enregistrée",
   "工具风险未登记生效，写能力须先经风险登记审批（V11）": "Le risque de l'outil n'est pas enregistré comme effectif ; la capacité d'écriture exige d'abord l'approbation du registre des risques (V11)",
   "数字员工域对本组织处于灰度关闭": "Le domaine des employés numériques est fermé en canari pour cette organisation",
-  "工作策略执行异常（fail-closed）": "Anomalie d'exécution de la stratégie de travail (fail-closed)"
+  "工作策略执行异常（fail-closed）": "Anomalie d'exécution de la stratégie de travail (fail-closed)",
+  "缺少 Bearer 令牌（OpenAI 兼容面要求平台令牌）": "Jeton Bearer manquant (l'interface compatible OpenAI exige un jeton de plateforme)",
+  "缺少权限点 modelgw.invoke": "Permission modelgw.invoke manquante",
+  "缺少权限点 modelgw.invoke（模型网关调用）": "Permission modelgw.invoke manquante (appel de passerelle modèle)",
+  "该令牌绑定了专用受众（{aud}），不能用于 OpenAI 兼容面；请使用登录会话/PAT 或 client-credentials 令牌": "Ce jeton est lié à une audience dédiée ({aud}) et ne peut pas être utilisé sur l'interface compatible OpenAI ; utilisez une session/PAT ou un jeton client-credentials",
+  "委托令牌受众不匹配（{aud}）": "Non-concordance d'audience du jeton délégué ({aud})",
+  "缺少 model 字段（OpenAI 兼容面按模型 slug 路由）": "Champ model manquant (l'interface compatible OpenAI route par slug de modèle)",
+  "messages 必填（非空数组，逐条含 role 字符串）": "messages est requis (tableau non vide, chaque élément avec une chaîne role)",
+  "x-ybk-data-class 仅接受 public/internal/secret": "x-ybk-data-class n’accepte que public/internal/secret",
+  "调用者无可归属组织，且平台无根组织——请配置 x-ybk-org 或为调用主体登记组织归属": "L'appelant n'a aucune organisation et la plateforme n'a pas d'org racine — définissez x-ybk-org ou enregistrez une organisation pour l'appelant",
+  "模型上游未返回流式响应体": "L'amont du modèle n'a pas renvoyé de corps en flux",
+  "模型流式调用超时（{ms}ms）": "Expiration de l'appel en flux du modèle ({ms}ms)"
 }
