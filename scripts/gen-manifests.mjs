@@ -179,6 +179,8 @@ const PLUGINS = [
       'POST /mcp/services/:serviceSlug（服务级 MCP 数据面：Bearer 平台令牌或 aud=mcp:service:<slug> 委托令牌，initialize/ping/tools/list/tools/call，tools/list 经 authorizedToolsFor 按调用方过滤，tools/call 统一走网关 invoke 链） · GET/DELETE /mcp/services/:serviceSlug（Streamable HTTP 会话语义与平台 /mcp 一致：GET=SSE 长流不支持 405，DELETE=会话终结恒成功） · POST /mcp/s/:serviceId（同上别名，按服务 ID 直达） · GET/DELETE /mcp/s/:serviceId（同上）',
       // W3-T5 §12/§14（防覆盖同步，与手工 manifest/api.yaml 一致）：策略模拟与 scope 模板（dry 语义不落库）
       'POST /api/mcp/perm-groups/dry-run（mcp.permgroup.write；权限变更影响预演：newServices/writeTools/confidential/crossOrg/affectedSubjects，不落库） · POST /api/mcp/perm-groups/:id/scope-template（mcp.permgroup.read；按权限组策略生成资源限定 scope 模板 mcp.service:/mcp.tool: 形态，W3-T5 契约 §12/§14 控制台消费面）',
+      // P0-2 组合拼缝：dsh mcp.json 接入片段生成（URL 经 externalBase 感知 /rq 挂载；不代发令牌）
+      'GET /api/mcp/services/:id/dsh-config（mcp.service.read；dsh 接入配置生成：mcpServers 片段 + PAT/client-credentials/委托令牌三口径指引 + x-ybk-session 会话归集提示）',
     ],
     tools: ['mcp_service_list', 'mcp_deploy', 'mcp_offline', 'mcp_metrics', 'mcp_invoke', 'mcp_health_check'],
     ui: { routes: ['#/mcp'], menus: [{ group: 'AI 资源', items: ['MCP 服务'] }] },
@@ -239,7 +241,12 @@ const PLUGINS = [
       ['modelgw.degraded', 'emit', '渠道组降级链切换（IAW 1-2）'],
       ['modelgw.budget.warning', 'emit', '预算熔断预警（IAW 1-4）'],
     ],
-    api: ['# REST 面由 console 聚合暴露（见 console 清单 modelgw.* 各条）；工具面如下'],
+    api: [
+      '# OpenAI 兼容面（P0-1 组合拼缝；/v1 非 /api 域，免控制台鉴权；自校验 Bearer + modelgw.invoke，fail-closed）',
+      'GET /v1/models（OpenAI 目录裸形态：internal 分级 + online 过滤）',
+      'POST /v1/chat/completions（OpenAI 兼容：非流式重组响应 / 流式 SSE 透传；x-ybk-session 会话归集，x-ybk-ignored-fields 回执）',
+      '# REST 面由 console 聚合暴露（见 console 清单 modelgw.* 各条）；工具面如下',
+    ],
     tools: ['model_list'],
     ui: { routes: [], menus: [] },
   },
@@ -361,6 +368,7 @@ const PLUGINS = [
       'GET /api/usage/report?days=28&dim=tokens|cost（usage.read；设计适配 5.5 用量与成本报表：日序列/部门分摊占比环比/Top 资产/单位 DAU 成本，全部 usage 事件真实聚合）',
       'GET /api/modelgw/routes-usage（modelgw.read；设计适配 5.4 模型路由 30 天消耗：tokens30d/share/cost30d 按 model 聚合，零消耗路由诚实列 0）',
       'GET /api/usage/collaborations（usage.read；C4 协作链计量：context 单链明细或窗口 Top 协作链，contextId 归集一次跨员工协作总成本）',
+      'GET /api/usage/dsh-sessions?days=30（usage.read；P0-3 dsh 会话维度台账：x-ybk-session 归集的模型/工具调用量按会话聚合，主体/资源/事件/调用/tokens/成本/首末活跃）',
       'GET /api/usage/report/monthly（J4 月度用量报表：部门/Agent/Skill tokens 三维聚合；format=csv 自助导出）',
       'POST /api/usage/retention/purge（usage.admin；保留策略手动巡检，body.days 可临时收紧窗口，0=跳过）',
       'GET /api/usage/summary?window=today|month&org=&subject=（panel.read；IAW 4-1 成本摘要+预算进度，非 usage.read 主体强制收敛自身组织）',

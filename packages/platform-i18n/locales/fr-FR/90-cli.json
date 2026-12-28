@@ -448,5 +448,9 @@
   "（含 skill.zip 包）": " (avec le paquet skill.zip)",
   "（灰度 {n}%）": " (canari {n} %)",
   "（空结果）": "(résultat vide)",
-  "（解除引用组：{groups}）": " (groupes libérés : {groups})"
+  "（解除引用组：{groups}）": " (groupes libérés : {groups})",
+  "用法：mcp dsh-config <服务ID或slug>": "Usage : mcp dsh-config <ID ou slug du service>",
+  "获取令牌（Authorization 占位替换）：": "Obtenir un jeton (remplacer le paramètre fictif Authorization) :",
+  "配置如上——粘进 dsh 的 mcp.json；可选携带 x-ybk-session 头按会话归集用量": "Configuration ci-dessus — à coller dans le mcp.json de dsh ; envoyez facultativement l'en-tête x-ybk-session pour attribuer l'usage par session",
+  "            dsh-config <id或slug>                生成 dsh mcp.json 接入片段（含令牌口径指引）": "            dsh-config <id ou slug>                générer le fragment mcp.json pour dsh (avec guide de jeton)"
 }

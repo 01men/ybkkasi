@@ -402,7 +402,7 @@ export function apply(ctx: Context) {
 
   registerAuthnRoutes(ctx, { http, guarded, body, changeLog, caller, requestOrigin })
 
-  registerMcpRoutes(ctx, { http, guarded, body, changeLog, caller, maskServiceHeaders })
+  registerMcpRoutes(ctx, { http, guarded, body, changeLog, caller, maskServiceHeaders, requestOrigin })
 
   registerSkillRoutes(ctx, { http, guarded, body, changeLog, caller })
   registerNasRoutes(ctx, { http, guarded, body, changeLog, caller, requirePermission, requestOrigin })

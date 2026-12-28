@@ -263,6 +263,12 @@ export interface InvokeCaller {
   scopes?: string[]
   /** 调用链 trace id（入口从 X-Trace-Id / mcp-session-id 头或受管 invocation 取；缺省入口生成）。 */
   traceId?: string
+  /**
+   * 会话/协作链归集 ID（P0-3 组合拼缝，additive）：数据面入口从 x-ybk-session 头归一化
+   * （dsh-session:<id>），随调用落 usage 事件 contextId——「数字员工 · dsh 会话」台账聚合键；
+   * 既有调用方（工具面 mcp_invoke 等）零感知。
+   */
+  contextId?: string
   /** 跨组织审批引用（context.approvalId）：visibility='cross-org' 服务的有效审批单 id。 */
   approvalId?: string
   /**
@@ -1993,6 +1999,8 @@ export class McpService extends Service {
           // 全链 trace（W3-T5 §14）：trace_id 从「仅受管调用回填 invocationId」扩展为全部 real
           // 调用回填——受管调用仍优先 invocationId（workforce 账本可穿透），其余用本次 traceId
           trace_id: work?.invocationId ?? record.traceId ?? '',
+          // 会话维度归集（P0-3 additive）：dsh 会话调用按 contextId 落账（dsh-session:<id>）
+          ...(caller.contextId ? { contextId: caller.contextId } : {}),
         })
       } catch (error) {
         this.ctx.logger('mcp').warn('usage 计量登记失败', error)

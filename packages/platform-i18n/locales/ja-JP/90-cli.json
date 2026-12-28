@@ -448,5 +448,9 @@
   "（含 skill.zip 包）": "（skill.zip パッケージ付き）",
   "（灰度 {n}%）": "（カナリア {n}%）",
   "（空结果）": "（空の結果）",
-  "（解除引用组：{groups}）": "（参照解除グループ：{groups}）"
+  "（解除引用组：{groups}）": "（参照解除グループ：{groups}）",
+  "用法：mcp dsh-config <服务ID或slug>": "使い方：mcp dsh-config <サービスID または slug>",
+  "获取令牌（Authorization 占位替换）：": "トークンを取得（Authorization プレースホルダーを置換）：",
+  "配置如上——粘进 dsh 的 mcp.json；可选携带 x-ybk-session 头按会话归集用量": "上記の設定を dsh の mcp.json に貼り付けてください。任意で x-ybk-session ヘッダーを付けると使用量がセッション単位で集計されます",
+  "            dsh-config <id或slug>                生成 dsh mcp.json 接入片段（含令牌口径指引）": "            dsh-config <id または slug>                dsh の mcp.json 接続スニペットを生成（トークン指針付き）"
 }

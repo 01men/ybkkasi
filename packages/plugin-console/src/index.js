@@ -388,7 +388,7 @@ export function apply(ctx) {
     registerDashboardRoutes(ctx, { http, guarded, body, changeLog, caller });
     registerIamRoutes(ctx, { http, guarded, body, changeLog, caller });
     registerAuthnRoutes(ctx, { http, guarded, body, changeLog, caller, requestOrigin });
-    registerMcpRoutes(ctx, { http, guarded, body, changeLog, caller, maskServiceHeaders });
+    registerMcpRoutes(ctx, { http, guarded, body, changeLog, caller, maskServiceHeaders, requestOrigin });
     registerSkillRoutes(ctx, { http, guarded, body, changeLog, caller });
     registerNasRoutes(ctx, { http, guarded, body, changeLog, caller, requirePermission, requestOrigin });
     registerAgentRoutes(ctx, { http, guarded, body, changeLog, caller, requestOrigin, requirePermission, enrichTopology });

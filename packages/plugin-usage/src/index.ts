@@ -726,6 +726,60 @@ export class UsageService extends Service {
   }
 
   /**
+   * dsh 会话维度聚合（P0-3 组合拼缝，2026-12-28，只读 additive）：context_id 以 dsh-session:
+   * 为前缀的用量事件按会话归集——「数字员工 · dsh 会话」台账的数据源。openai-compat
+   * （/v1/chat/completions）与 MCP 数据面（/mcp/services/*）的调用经 x-ybk-session 头落
+   * context_id（与 A2A 协作链 contextId 前缀命名空间区分）。
+   * 口径：inputTokens/outputTokens 按 meters 键精确求和（流式调用上游未回 usage 时只有
+   * calls 米，token 列如实为 0——不造假）；calls 同 usageReport 口径（无 calls 米按 1 计）；
+   * cost_cents 内部成本参考。
+   */
+  dshSessions(fromIso: string, limit = 100): Array<{
+    contextId: string
+    subjects: string[]
+    orgs: string[]
+    resources: string[]
+    events: number
+    calls: number
+    inputTokens: number
+    outputTokens: number
+    cost_cents: number
+    firstAt: string
+    lastAt: string
+  }> {
+    const tokensExpr = (key: string) => `COALESCE(SUM((SELECT SUM(CAST(json_extract(m.value, '$.value') AS INTEGER)) FROM json_each(e.meters_json) m WHERE json_extract(m.value, '$.key') = '${key}')), 0)`
+    const callsExpr = "COALESCE(SUM(COALESCE((SELECT SUM(CAST(json_extract(m.value, '$.value') AS INTEGER)) FROM json_each(e.meters_json) m WHERE json_extract(m.value, '$.key') = 'calls'), 1)), 0)"
+    return this.ctx.txnStore.sql<{
+      context_id: string
+      subjects: string
+      orgs: string
+      resources: string
+      events: number
+      calls: number
+      inputTokens: number
+      outputTokens: number
+      cost_cents: number
+      firstAt: string
+      lastAt: string
+    }>(
+      `SELECT e.context_id, group_concat(DISTINCT e.subject) AS subjects, group_concat(DISTINCT e.org) AS orgs, group_concat(DISTINCT e.resource) AS resources, COUNT(*) AS events, ${callsExpr} AS calls, ${tokensExpr('input_tokens')} AS inputTokens, ${tokensExpr('output_tokens')} AS outputTokens, COALESCE(SUM(CAST(json_extract(e.pricing_json, '$.cost_cents') AS INTEGER)), 0) AS cost_cents, MIN(e.occurred_at) AS firstAt, MAX(e.occurred_at) AS lastAt FROM usage_events e WHERE e.occurred_at >= ? AND e.context_id LIKE 'dsh-session:%' GROUP BY e.context_id ORDER BY lastAt DESC, events DESC LIMIT ?`,
+      [fromIso, Math.min(Math.max(limit, 1), 500)],
+    ).map((row) => ({
+      contextId: row.context_id,
+      subjects: String(row.subjects ?? '').split(',').filter(Boolean),
+      orgs: String(row.orgs ?? '').split(',').filter(Boolean),
+      resources: String(row.resources ?? '').split(',').filter(Boolean),
+      events: Number(row.events),
+      calls: Number(row.calls) || 0,
+      inputTokens: Number(row.inputTokens) || 0,
+      outputTokens: Number(row.outputTokens) || 0,
+      cost_cents: Number(row.cost_cents) || 0,
+      firstAt: String(row.firstAt),
+      lastAt: String(row.lastAt),
+    }))
+  }
+
+  /**
    * 资产台账/用量报表聚合（设计适配 2026-10-14，只读 additive）：
    * 窗口 [from, to) 内按 资源/部门/日 三维分组的 调用数+tokens+内部成本 聚合。
    *

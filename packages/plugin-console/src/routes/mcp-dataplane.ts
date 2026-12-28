@@ -18,7 +18,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { t } from '../../../platform-i18n/src/index.ts'
 import {
   lookupsFromHost, resolveUnifiedPrincipal, toCallerInfo, toInvokeCaller,
-  permissionPointAllows, parseTraceparent, sha256Hex,
+  permissionPointAllows, parseTraceparent, sha256Hex, SESSION_HEADER, sessionContextOf,
 } from '../../../platform-core/src/index.ts'
 import type { CallerInfo, HttpExchange, UnifiedPrincipal } from '../../../platform-core/src/index.ts'
 import type { ConsoleRouteDeps } from './deps.ts'
@@ -207,12 +207,21 @@ export function registerMcpDataplaneRoutes(ctx: Context, deps: Pick<ConsoleRoute
     // W3-T5（契约 §11/§12/§13/§14）additive 事实附加：org/租户/委托链用户/scopes 供 PDP
     // org-constraint 与 iam-permission 第一层消费；traceId 从 X-Trace-Id（32hex）/traceparent/
     // mcp-session-id 头取（会话 id 经 sha256 折算 32hex，同会话同 trace 根；均缺席由网关入口生成）。
+    // P0-3 组合拼缝（additive）：x-ybk-session 头 → contextId=dsh-session:<id>，随调用落
+    // usage 事件（「数字员工 · dsh 会话」台账聚合键）；格式非法按 JSON-RPC -32602 回绝，不静默丢。
+    let sessionContext: string | undefined
+    try {
+      sessionContext = sessionContextOf(exchange.headers[SESSION_HEADER])
+    } catch (error) {
+      return replyError(exchange, id, -32602, error instanceof Error ? error.message : String(error), 'BAD_SESSION_HEADER')
+    }
     const invokeCaller = {
       ...toInvokeCaller(caller.unified),
       ...(caller.unified.orgId !== undefined ? { orgId: caller.unified.orgId } : {}),
       ...(caller.unified.tenantId !== undefined ? { tenantId: caller.unified.tenantId } : {}),
       ...(caller.unified.subjectUserId !== undefined ? { subjectUserId: caller.unified.subjectUserId } : {}),
       scopes: [...caller.unified.scopes],
+      ...(sessionContext !== undefined ? { contextId: sessionContext } : {}),
       ...traceIdFrom(exchange),
     } as InvokeCaller
     const resultReply = (result: unknown, extraHeaders?: Record<string, string>) =>

@@ -1977,6 +1977,126 @@ try {
     !noOrgInvoke.ok && /(归口组织|组织归属)/.test(JSON.stringify(noOrgInvoke.error ?? {})), JSON.stringify(noOrgInvoke.error))
   modelStub.close()
 
+  // ================================================================ P0-1 · modelgw OpenAI 兼容面（组合拼缝，2026-12-28）
+  section('P0-1：modelgw OpenAI 兼容面（/v1/models + /v1/chat/completions，dsh llm 桥上游）')
+  {
+    // 专用 stub 上游：非流式 usage {7,13}；流式按模型分流——ds-stub-openai 末帧带 usage {11,22}，
+    // ds-stub-openai-nou 不带 usage（验证「上游不回 usage 时只记 calls、token 缺省不造假 0」口径）
+    const p0Stub = createServer(async (req, res) => {
+      if (!(req.url ?? '').endsWith('/chat/completions')) { res.writeHead(404).end('{}'); return }
+      let raw = ''
+      for await (const chunk of req) raw += chunk
+      const p = JSON.parse(raw || '{}')
+      if (p.stream) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' })
+        const frames = [
+          `data: ${JSON.stringify({ id: 'p0', choices: [{ index: 0, delta: { role: 'assistant', content: '流' } }] })}\n\n`,
+          `data: ${JSON.stringify({ id: 'p0', choices: [{ index: 0, delta: { content: '式' } }] })}\n\n`,
+          `data: ${JSON.stringify({ id: 'p0', choices: [], ...(p.model.endsWith('-nou') ? {} : { usage: { prompt_tokens: 11, completion_tokens: 22 } }) })}\n\n`,
+          'data: [DONE]\n\n',
+        ]
+        frames.forEach((frame, index) => setTimeout(() => { res.write(frame); if (index === frames.length - 1) res.end() }, index * 10))
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ id: 'p0', choices: [{ index: 0, message: { role: 'assistant', content: 'OpenAI 兼容面自测应答' }, finish_reason: 'stop' }], usage: { prompt_tokens: 7, completion_tokens: 13 } }))
+    })
+    await new Promise((resolve) => p0Stub.listen(0, '127.0.0.1', resolve))
+    const p0Port = p0Stub.address().port
+    for (const slug of ['ds-stub-openai', 'ds-stub-openai-nou']) {
+      await api('POST', '/api/modelgw/models', { token: admin, body: { slug, displayName: `OpenAI 兼容面自测（${slug}）`, provider: 'stub', endpoint: `http://127.0.0.1:${p0Port}/v1`, apiKey: 'stub-key', costCentsPerKTokens: 0 } })
+    }
+
+    // -- 鉴权负例（自校验面，OpenAI 错误体形态） --------------------------------
+    const v1Anon = await rawReq('GET', '/v1/models')
+    check('P0-1：/v1/models 无令牌 401（MISSING_API_KEY，OpenAI 错误体）', v1Anon.status === 401 && JSON.parse(v1Anon.body).error?.code === 'MISSING_API_KEY', v1Anon.body.slice(0, 200))
+    const v1Bad = await rawReq('GET', '/v1/models', { headers: { authorization: 'Bearer dst1.bogus.sig' } })
+    check('P0-1：坏令牌 401（INVALID_API_KEY）', v1Bad.status === 401 && JSON.parse(v1Bad.body).error?.code === 'INVALID_API_KEY', v1Bad.body.slice(0, 200))
+
+    // -- 目录面 ----------------------------------------------------------------
+    const v1Models = await rawReq('GET', '/v1/models', { headers: { authorization: `Bearer ${admin}` } })
+    const v1ModelsBody = JSON.parse(v1Models.body)
+    check('P0-1：/v1/models 200 OpenAI 裸形态（object=list 且含自测模型）',
+      v1Models.status === 200 && v1ModelsBody.object === 'list' && v1ModelsBody.data.some((m) => m.id === 'ds-stub-openai' && m.owned_by === 'stub'), v1Models.body.slice(0, 200))
+    const patIssue = await api('POST', '/api/authn/mcp-tokens', { token: admin, body: { label: 'P0-1 OpenAI 面 PAT 自测' } })
+    const v1Pat = await rawReq('GET', '/v1/models', { headers: { authorization: `Bearer ${patIssue.data?.token}` } })
+    check('P0-1：个人接入令牌（PAT）可用于 /v1/models（人类本人长效口径）', patIssue.ok && v1Pat.status === 200, JSON.stringify(patIssue.error))
+
+    // -- 非流式 ----------------------------------------------------------------
+    const chatRaw = await rawReq('POST', '/v1/chat/completions', {
+      headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json', 'x-ybk-session': 'p0-openai-1' },
+      body: JSON.stringify({ model: 'ds-stub-openai', messages: [{ role: 'user', content: '非流式自测' }], top_p: 0.9 }),
+    })
+    const chat = JSON.parse(chatRaw.body)
+    check('P0-1：非流式 chat/completions 200（OpenAI 形态 + 实测 usage 透传）',
+      chatRaw.status === 200 && chat.object === 'chat.completion' && chat.choices?.[0]?.message?.content === 'OpenAI 兼容面自测应答'
+        && chat.usage?.prompt_tokens === 7 && chat.usage?.completion_tokens === 13 && chat.usage?.total_tokens === 20, chatRaw.body.slice(0, 300))
+    check('P0-1：支持子集外字段显式回执（x-ybk-ignored-fields 含 top_p，不静默吞）',
+      String(chatRaw.headers['x-ybk-ignored-fields'] ?? '').includes('top_p'), JSON.stringify(chatRaw.headers))
+    const evNonStream = await api('GET', '/api/usage/events?resource=model:ds-stub-openai', { token: admin })
+    check('P0-1：非流式调用落计量且带会话归集（contextId=dsh-session:p0-openai-1）',
+      evNonStream.ok && (evNonStream.data.items ?? []).some((e) => e.contextId === 'dsh-session:p0-openai-1'), JSON.stringify(evNonStream.data?.items?.slice(0, 2)))
+
+    // -- 流式 ------------------------------------------------------------------
+    const streamRaw = await rawReq('POST', '/v1/chat/completions', {
+      headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json', 'x-ybk-session': 'p0-openai-1' },
+      body: JSON.stringify({ model: 'ds-stub-openai', messages: [{ role: 'user', content: '流式自测' }], stream: true }),
+    })
+    check('P0-1：流式 SSE 帧透传（delta 帧 + usage 帧 + [DONE]）',
+      streamRaw.status === 200 && (streamRaw.headers['content-type'] ?? '').includes('text/event-stream')
+        && streamRaw.body.includes('"delta"') && streamRaw.body.includes('"usage"') && streamRaw.body.includes('data: [DONE]'), streamRaw.body.slice(0, 200))
+    const evStream = await api('GET', '/api/usage/events?resource=model:ds-stub-openai', { token: admin })
+    const streamEvent = (evStream.data.items ?? []).find((e) => (e.meters ?? []).some((m) => m.key === 'output_tokens' && m.value === 22))
+    check('P0-1：流式调用按末帧实测 usage 计量（input=11/output=22）',
+      Boolean(streamEvent) && (streamEvent.meters ?? []).some((m) => m.key === 'input_tokens' && m.value === 11), JSON.stringify(evStream.data?.items?.[0]?.meters))
+    // 上游不回 usage：改记 platform:modelgw-stream（calls 单米）——token 未知不写 0
+    const nouRaw = await rawReq('POST', '/v1/chat/completions', {
+      headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json', 'x-ybk-session': 'p0-openai-2' },
+      body: JSON.stringify({ model: 'ds-stub-openai-nou', messages: [{ role: 'user', content: '无 usage 流' }], stream: true }),
+    })
+    const evNou = await api('GET', '/api/usage/events?resource=platform:modelgw-stream', { token: admin })
+    const nouEvent = (evNou.data.items ?? []).find((e) => e.contextId === 'dsh-session:p0-openai-2')
+    check('P0-1：上游不回 usage 的流式调用记 platform:modelgw-stream（calls 单米，token 不造假 0）',
+      nouRaw.status === 200 && Boolean(nouEvent) && (nouEvent.meters ?? []).some((m) => m.key === 'calls' && m.value === 1)
+        && !(nouEvent.meters ?? []).some((m) => m.key === 'input_tokens' || m.key === 'output_tokens'), JSON.stringify(nouEvent?.meters))
+
+    // -- 会话聚合（数字员工 · dsh 会话台账数据源） -------------------------------
+    const agg = await api('GET', '/api/usage/dsh-sessions?days=1', { token: admin })
+    const row1 = (agg.data?.sessions ?? []).find((row) => row.contextId === 'dsh-session:p0-openai-1')
+    const row2 = (agg.data?.sessions ?? []).find((row) => row.contextId === 'dsh-session:p0-openai-2')
+    check('P0-3：dsh 会话聚合（两次调用 18/35 tokens、2 事件、主体/资源齐备）',
+      agg.ok && Boolean(row1) && row1.calls === 2 && row1.inputTokens === 18 && row1.outputTokens === 35
+        && row1.subjects.some((s) => s.startsWith('user:')) && row1.resources.includes('model:ds-stub-openai'), JSON.stringify(row1))
+    check('P0-3：无 usage 流会话聚合如实 0 token（calls=1，资源记 platform:modelgw-stream）',
+      Boolean(row2) && row2.calls === 1 && row2.inputTokens === 0 && row2.outputTokens === 0
+        && row2.resources.includes('platform:modelgw-stream'), JSON.stringify(row2))
+    const workforcePage = await rawReq('GET', '/js/pages/workforce.js')
+    check('P0-3：控制台「数字员工 · dsh 会话」页面静态资源可伺服', workforcePage.status === 200, `status=${workforcePage.status}`)
+
+    // -- 请求校验负例 ------------------------------------------------------------
+    const badSession = await rawReq('POST', '/v1/chat/completions', {
+      headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json', 'x-ybk-session': 'bad sess!' },
+      body: JSON.stringify({ model: 'ds-stub-openai', messages: [{ role: 'user', content: 'x' }] }),
+    })
+    check('P0-1：非法 x-ybk-session 头 400（BAD_SESSION_HEADER）', badSession.status === 400 && JSON.parse(badSession.body).error?.code === 'BAD_SESSION_HEADER', badSession.body.slice(0, 200))
+    const badClass = await rawReq('POST', '/v1/chat/completions', {
+      headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json', 'x-ybk-data-class': 'topsecret' },
+      body: JSON.stringify({ model: 'ds-stub-openai', messages: [{ role: 'user', content: 'x' }] }),
+    })
+    check('P0-1：非法 x-ybk-data-class 400（BAD_DATA_CLASS）', badClass.status === 400 && JSON.parse(badClass.body).error?.code === 'BAD_DATA_CLASS', badClass.body.slice(0, 200))
+    const noModel = await rawReq('POST', '/v1/chat/completions', {
+      headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ messages: [{ role: 'user', content: 'x' }] }),
+    })
+    check('P0-1：缺 model 400（MODEL_REQUIRED）', noModel.status === 400 && JSON.parse(noModel.body).error?.code === 'MODEL_REQUIRED', noModel.body.slice(0, 200))
+    const ghostModel = await rawReq('POST', '/v1/chat/completions', {
+      headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'ghost-openai', messages: [{ role: 'user', content: 'x' }] }),
+    })
+    check('P0-1：模型不存在 404（MODEL_NOT_FOUND，不造假 completion）', ghostModel.status === 404 && JSON.parse(ghostModel.body).error?.code === 'MODEL_NOT_FOUND', ghostModel.body.slice(0, 200))
+    p0Stub.close()
+  }
+
   // #14 复核（2026-10-29）：存量事件覆盖率盲区——覆盖率标注字段引入前入账的事件无
   // cost_status/nonbillable，此前 summary 的 not_priced 只认标注 → 存量零费率事件
   //「既非 priced 也非 notPriced」（复核实测 priced=0/notPriced=0）。现读侧按零费率
@@ -2380,6 +2500,39 @@ try {
   const mcpUsage = await api('GET', '/api/usage/events?resource=mcp:real-backend', { token: admin })
   check('MCP real 调用自动进入计量管道（含失败调用）', mcpUsage.ok && mcpUsage.data.total >= 2
     && mcpUsage.data.items.every((e) => typeof e.tenant_id === 'string' && e.tenant_id.length > 0 && e.principal.startsWith('org:')), JSON.stringify((mcpUsage.data?.items ?? []).map((e) => ({ t: e.tenant_id, p: e.principal, r: e.resource }))))
+
+  // ================================================================ P0-2/P0-3 · dsh 接入配置与数据面会话归集（组合拼缝，2026-12-28）
+  section('P0-2/P0-3：MCP 数据面 dsh 接入（dsh-config 生成 + x-ybk-session 会话归集）')
+  {
+    const dshCfg = await api('GET', `/api/mcp/services/${realId}/dsh-config`, { token: admin })
+    check('P0-2：dsh-config 生成 mcpServers 片段（URL 指向数据面 + 三口径令牌指引）',
+      dshCfg.ok && dshCfg.data.mcpServers?.['real-backend']?.url.endsWith('/mcp/services/real-backend')
+        && Object.keys(dshCfg.data.tokenGuide ?? {}).length === 3, JSON.stringify(dshCfg.error ?? dshCfg.data?.mcpServers))
+    const dshCfgBySlug = await api('GET', '/api/mcp/services/real-backend/dsh-config', { token: admin })
+    check('P0-2：dsh-config 按 slug 寻址同样可达', dshCfgBySlug.ok && dshCfgBySlug.data.service?.id === realId, JSON.stringify(dshCfgBySlug.error))
+    const dshCfgGhost = await api('GET', '/api/mcp/services/no-such-svc/dsh-config', { token: admin })
+    check('P0-2：dsh-config 不存在的服务 400（不泄露内部状态）', !dshCfgGhost.ok && dshCfgGhost.status === 400, JSON.stringify(dshCfgGhost.error))
+
+    // 数据面 tools/call 携带 x-ybk-session：调用照常走网关链，用量按会话归集
+    const dpCall = await rawReq('POST', '/mcp/services/real-backend', {
+      headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json', 'x-ybk-session': 'p0-dp-1' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 770, method: 'tools/call', params: { name: 'real_query', arguments: { q: 'dsh 会话归集自测' } } }),
+    })
+    const dpCallBody = JSON.parse(dpCall.body)
+    check('P0-3：数据面 tools/call 携带 x-ybk-session 照常成功（网关链不受影响）',
+      dpCall.status === 200 && JSON.stringify(dpCallBody.result ?? '').includes('real-echo:real_query'), dpCall.body.slice(0, 200))
+    const dpBad = await rawReq('POST', '/mcp/services/real-backend', {
+      headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json', 'x-ybk-session': 'bad sess!' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 771, method: 'tools/call', params: { name: 'real_query', arguments: {} } }),
+    })
+    const dpBadBody = JSON.parse(dpBad.body)
+    check('P0-3：数据面非法 x-ybk-session 头 -32602（BAD_SESSION_HEADER，不静默丢；JSON-RPC 协议错误走 200）',
+      dpBad.status === 200 && dpBadBody.error?.code === -32602 && dpBadBody.error?.data?.code === 'BAD_SESSION_HEADER', dpBad.body.slice(0, 200))
+    const dpAgg = await api('GET', '/api/usage/dsh-sessions?days=1', { token: admin })
+    const dpRow = (dpAgg.data?.sessions ?? []).find((row) => row.contextId === 'dsh-session:p0-dp-1')
+    check('P0-3：数据面调用量按会话归集（resources 含 mcp:real-backend）',
+      Boolean(dpRow) && dpRow.resources.includes('mcp:real-backend') && dpRow.calls >= 1, JSON.stringify(dpRow))
+  }
 
   const deadSvc = await api('POST', '/api/mcp/services', { token: admin, body: { name: '不可达服务', slug: 'dead-backend', orgId: newOrg.data.id, endpoint: 'http://127.0.0.1:1/mcp', mode: 'external', exec: 'real', tools: [{ name: 'x', description: 'x', inputSchema: { type: 'object' }, riskLevel: 'read' }] } })
   const deadVerify = await api('POST', `/api/mcp/services/${deadSvc.data.id}/verify`, { token: admin })

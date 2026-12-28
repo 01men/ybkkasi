@@ -50,6 +50,18 @@ export function registerUsageRoutes(ctx: Context, deps: ConsoleRouteDeps): void 
     return { from, top: ctx.usage.collaborationSummary(from, Math.min(Number(exchange.query.get('limit') ?? 20) || 20, 100)) }
   })
 
+  // -- dsh 会话维度台账（P0-3 组合拼缝，2026-12-28） ---------------------------
+  // x-ybk-session 归集的用量按会话聚合（「数字员工 · dsh 会话」控制台页数据源）：
+  // 模型走 /v1/chat/completions、工具走 /mcp/services/*，contextId=dsh-session:<id>。
+  guarded('GET', '/api/usage/dsh-sessions', 'usage.read', (exchange) => {
+    const days = Math.min(Math.max(Number(exchange.query.get('days') ?? 30) || 30, 1), 365)
+    const from = new Date(Date.now() - days * 86_400_000).toISOString()
+    return {
+      from,
+      sessions: ctx.usage.dshSessions(from, Math.min(Number(exchange.query.get('limit') ?? 100) || 100, 500)),
+    }
+  })
+
   // -- 用量与成本报表（设计适配规格 5.5，2026-10-14） --------------------------
   // 28 天（可调 1-90）用量报表：日序列 / 部门分摊（占比+环比）/ Top 资产 / 单位 DAU 成本。
   // 全部 usage 事件真实聚合（usageReport 只读方法）；dim 只影响 topAssets 排序与占比基数，

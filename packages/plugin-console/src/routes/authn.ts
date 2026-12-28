@@ -159,6 +159,9 @@ export function registerAuthnRoutes(ctx: Context, deps: AuthnRouteDeps): void {
       label,
     })
     const origin = requestOrigin(exchange) ?? 'http://127.0.0.1:7300'
+    // P0-2（2026-12-28）：/rq 挂载形态下 mcpServers 配置 URL 须带对外前缀——此前只拼 origin，
+    // dsh 宿主挂载形态生成的配置指向不存在的根路径端点（externalBase 感知先例：auth.ts webBase）
+    const webBase = ctx.httpServer?.externalBase ?? ''
     changeLog(exchange, 'authn.mcp_token.issue', 'token', record.jti.slice(0, 8), label, `ttl=${ttlHours}h`)
     return {
       token,
@@ -169,7 +172,7 @@ export function registerAuthnRoutes(ctx: Context, deps: AuthnRouteDeps): void {
         mcpServers: {
           [MCP_SERVER_NAME]: {
             type: 'http',
-            url: `${origin}/mcp`,
+            url: `${origin}${webBase}/mcp`,
             headers: { Authorization: `Bearer ${token}` },
           },
         },

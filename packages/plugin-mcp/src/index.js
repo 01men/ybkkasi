@@ -1658,6 +1658,8 @@ export class McpService extends Service {
                     // 全链 trace（W3-T5 §14）：trace_id 从「仅受管调用回填 invocationId」扩展为全部 real
                     // 调用回填——受管调用仍优先 invocationId（workforce 账本可穿透），其余用本次 traceId
                     trace_id: work?.invocationId ?? record.traceId ?? '',
+                    // 会话维度归集（P0-3 additive）：dsh 会话调用按 contextId 落账（dsh-session:<id>）
+                    ...(caller.contextId ? { contextId: caller.contextId } : {}),
                 });
             }
             catch (error) {

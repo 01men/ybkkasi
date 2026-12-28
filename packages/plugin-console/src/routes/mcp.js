@@ -3,7 +3,7 @@ import { workRefFromArgs } from "../../../plugin-mcp/src/tools.js";
 import { envSecretAllowed, plainSensitiveHeaderViolation } from "../../../plugin-mcp/src/secret-broker.js";
 import { t } from "../../../platform-i18n/src/index.js";
 export function registerMcpRoutes(ctx, deps) {
-    const { guarded, body, changeLog, caller, maskServiceHeaders } = deps;
+    const { guarded, body, changeLog, caller, maskServiceHeaders, requestOrigin } = deps;
     /**
      * MCP 网关调用方身份解析（MCP 治理契约 §2，W2-T3 收敛）：优先读鉴权中间件写入的
      * exchange.principal.unified 经 toInvokeCaller 投影——与平台 /mcp bridge、服务级数据面
@@ -47,6 +47,38 @@ export function registerMcpRoutes(ctx, deps) {
         services: ctx.mcpRegistry.services().all().map(maskServiceHeaders),
         overview: ctx.mcpRegistry.metricsOverview(),
     }));
+    /**
+     * dsh 接入配置生成（P0-2 组合拼缝，2026-12-28）：把单个已纳管 MCP 服务的数据面端点
+     * （POST /mcp/services/:slug）产出可直接粘进 dsh mcp.json 的 mcpServers 片段。
+     * 令牌口径：不代发令牌——人类用户 dsh 实例走「我的接入」PAT（POST /api/authn/mcp-tokens，
+     * 仅限本人）；机器/数字员工实例走 client-credentials 短时令牌（POST /api/auth/client-credentials）
+     * 或 audience 精确委托令牌（POST /api/authn/token/exchange，TTL ≤1h，适合脚本短跑）。
+     * URL 经 requestOrigin + externalBase 拼接，/rq 挂载形态自动带前缀。
+     */
+    guarded('GET', '/api/mcp/services/:id/dsh-config', 'mcp.service.read', (exchange) => {
+        const service = ctx.mcpRegistry.services().get(exchange.params['id'])
+            ?? ctx.mcpRegistry.services().findOne((item) => item.slug === exchange.params['id']);
+        if (!service)
+            throw new Error(t('MCP 服务不存在：{id}', { id: exchange.params['id'] }));
+        const webBase = ctx.httpServer?.externalBase ?? '';
+        const origin = requestOrigin(exchange) ?? 'http://127.0.0.1:7300';
+        const url = `${origin}${webBase}/mcp/services/${service.slug}`;
+        const slug = service.slug;
+        return {
+            service: { id: service.id, slug, name: service.name, status: service.status },
+            // 直接粘进 dsh 的 mcp.json（profile 级 MCP 配置）的片段；Authorization 占位
+            // 由调用方替换为按下方口径取得的令牌（本端点不代发，避免长令牌经 GET 响应扩散）
+            mcpServers: {
+                [slug]: { type: 'http', url, headers: { Authorization: 'Bearer <平台令牌：PAT（本人）/ client-credentials / 委托令牌>' } },
+            },
+            tokenGuide: {
+                pat: `POST ${origin}${webBase}/api/authn/mcp-tokens（人类本人，默认 30 天）`,
+                machine: `POST ${origin}${webBase}/api/auth/client-credentials（clientId/secret 换 2h 令牌）`,
+                delegated: `POST ${origin}${webBase}/api/authn/token/exchange（audience=mcp:service:${slug}，TTL ≤1h）`,
+            },
+            sessionHeader: 'x-ybk-session（可选）：携带 dsh 会话 id，调用量按会话归集进「数字员工 · dsh 会话」台账',
+        };
+    });
     guarded('POST', '/api/mcp/services', 'mcp.service.write', (exchange) => {
         const input = body(exchange);
         // 契约 §6：显式写路径敏感 headers 一律拒绝（明文密钥不入业务集合）；

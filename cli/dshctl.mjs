@@ -312,6 +312,7 @@ const COMMANDS = {
         '          scopes <principalId> --scopes=a,b[,c|*]   调整权限范围（存量令牌联动吊销）',
         '          rotate <principalId>                       轮换 clientSecret（仅本次展示，旧值立即失效）',
         '  mcp       list [--status=] | get <id> | metrics <id> | health <id>   MCP 服务列表 / 详情 / 指标 / 探活',
+        '            dsh-config <id或slug>                生成 dsh mcp.json 接入片段（含令牌口径指引）',
         '            deploy <id> [--gray=20] [--version=] [--changelog=] [--dry-run]   发布（灰度/预演）',
         '            rollback <id> --targetVersion=     回滚到指定版本',
         '            offline <id> --reason=<原因>      （L4：生成审批单）',
@@ -761,6 +762,19 @@ const COMMANDS = {
         return
       }
       if (action === 'health') { ok(JSON.stringify(await call('POST', `/api/mcp/services/${id}/health`))); return }
+      if (action === 'dsh-config') {
+        // P0-2 组合拼缝：产出可粘进 dsh mcp.json 的 mcpServers 片段（Authorization 为占位，
+        // 令牌口径见 tokenGuide——本命令不代发，避免长令牌经 stdout/日志扩散）
+        if (!id) fail(t('用法：mcp dsh-config <服务ID或slug>'))
+        const data = await call('GET', `/api/mcp/services/${id}/dsh-config`)
+        console.log(JSON.stringify({ mcpServers: data.mcpServers }, null, 2))
+        console.log(t('获取令牌（Authorization 占位替换）：'))
+        console.log(`  ${data.tokenGuide.pat}`)
+        console.log(`  ${data.tokenGuide.machine}`)
+        console.log(`  ${data.tokenGuide.delegated}`)
+        ok(t('配置如上——粘进 dsh 的 mcp.json；可选携带 x-ybk-session 头按会话归集用量'))
+        return
+      }
       if (action === 'deploy') {
         const body = { grayPercent: flag('gray') ? Number(flag('gray')) : undefined, version: flag('version'), changelog: flag('changelog'), dryRun: Boolean(DRY_RUN) }
         if (DRY_RUN) {

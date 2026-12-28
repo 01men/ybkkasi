@@ -448,5 +448,9 @@
   "（含 skill.zip 包）": " (with skill.zip package)",
   "（灰度 {n}%）": " (canary {n}%)",
   "（空结果）": "(empty result)",
-  "（解除引用组：{groups}）": " (released groups: {groups})"
+  "（解除引用组：{groups}）": " (released groups: {groups})",
+  "用法：mcp dsh-config <服务ID或slug>": "Usage: mcp dsh-config <service ID or slug>",
+  "获取令牌（Authorization 占位替换）：": "Obtain a token (replace the Authorization placeholder):",
+  "配置如上——粘进 dsh 的 mcp.json；可选携带 x-ybk-session 头按会话归集用量": "Config above — paste it into dsh's mcp.json; optionally send the x-ybk-session header to attribute usage per session",
+  "            dsh-config <id或slug>                生成 dsh mcp.json 接入片段（含令牌口径指引）": "            dsh-config <id or slug>                generate dsh mcp.json wiring snippet (with token guidance)"
 }

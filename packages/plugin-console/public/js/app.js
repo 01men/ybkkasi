@@ -67,6 +67,7 @@ const renderConnect = lazy('./pages/connect.js', 'renderConnect')
 const renderConnections = lazy('./pages/connections.js', 'renderConnections')
 const renderGateway = lazy('./pages/gateway.js', 'renderGateway')
 const renderUsage = lazy('./pages/usage.js', 'renderUsage')
+const renderWorkforce = lazy('./pages/workforce.js', 'renderWorkforce')
 const renderAccess = lazy('./pages/access.js', 'renderAccess')
 const renderIntake = lazy('./pages/intake.js', 'renderIntake')
 const renderMe = lazy('./pages/me.js', 'renderMe')
@@ -107,6 +108,8 @@ const NAV = [
     { path: '#/a2a', label: 'A2A 协作', icon: 'flow', perm: 'a2a.directory.read' },
     // UHP 执行：harnesses 注册表 + 执行记录（A2A 页的 UHP tab 的一级入口；同一页面不同落点）
     { path: '#/a2a?tab=uhp', label: 'UHP 执行', icon: 'cpu', perm: 'uhp.read' },
+    // 数字员工 · dsh 会话（P0-3）：x-ybk-session 归集的模型/工具调用量按会话聚合的台账
+    { path: '#/workforce', label: '数字员工会话', icon: 'bot', perm: 'usage.read' },
   ] },
   { section: rqI18n.t('治理'), items: [
     { path: '#/usage', label: '用量与成本', icon: 'barChart3', perm: 'usage.read' },
@@ -218,6 +221,7 @@ function navigate() {
     connections: renderConnections,
     gateway: renderGateway,
     usage: renderUsage,
+    workforce: renderWorkforce,
     access: renderAccess,
     intake: renderIntake,
     me: renderMe,
