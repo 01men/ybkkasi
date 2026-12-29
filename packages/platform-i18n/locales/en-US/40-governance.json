@@ -295,6 +295,7 @@
   "messages 必填（非空数组，逐条含 role 字符串）": "messages is required (non-empty array, each item with a role string)",
   "x-ybk-data-class 仅接受 public/internal/secret": "x-ybk-data-class only accepts public/internal/secret",
   "调用者无可归属组织，且平台无根组织——请配置 x-ybk-org 或为调用主体登记组织归属": "Caller has no organization and the platform has no root org — set x-ybk-org or register an organization for the caller",
+  "x-ybk-org 指定的组织未登记：{org}": "Organization specified by x-ybk-org is not registered: {org}",
   "模型上游未返回流式响应体": "Model upstream returned no streaming body",
   "模型流式调用超时（{ms}ms）": "Model streaming call timed out ({ms}ms)"
 }

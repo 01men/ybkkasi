@@ -557,11 +557,14 @@ export class UsageService extends Service {
      * 口径：inputTokens/outputTokens 按 meters 键精确求和（流式调用上游未回 usage 时只有
      * calls 米，token 列如实为 0——不造假）；calls 同 usageReport 口径（无 calls 米按 1 计）；
      * cost_cents 内部成本参考。
+     * toolTokens（2026-12-28 验收修复，additive）：MCP 数据面工具调用的计量键是 `tokens`
+     * （plugin-mcp recordCall：calls + tokens），不落在 input/output 两列——此前会话行把工具侧
+     * token 整体漏计（同一会话模型 53 tokens + 工具 4321 tokens 只显示 53），单列如实呈现。
      */
     dshSessions(fromIso, limit = 100) {
         const tokensExpr = (key) => `COALESCE(SUM((SELECT SUM(CAST(json_extract(m.value, '$.value') AS INTEGER)) FROM json_each(e.meters_json) m WHERE json_extract(m.value, '$.key') = '${key}')), 0)`;
         const callsExpr = "COALESCE(SUM(COALESCE((SELECT SUM(CAST(json_extract(m.value, '$.value') AS INTEGER)) FROM json_each(e.meters_json) m WHERE json_extract(m.value, '$.key') = 'calls'), 1)), 0)";
-        return this.ctx.txnStore.sql(`SELECT e.context_id, group_concat(DISTINCT e.subject) AS subjects, group_concat(DISTINCT e.org) AS orgs, group_concat(DISTINCT e.resource) AS resources, COUNT(*) AS events, ${callsExpr} AS calls, ${tokensExpr('input_tokens')} AS inputTokens, ${tokensExpr('output_tokens')} AS outputTokens, COALESCE(SUM(CAST(json_extract(e.pricing_json, '$.cost_cents') AS INTEGER)), 0) AS cost_cents, MIN(e.occurred_at) AS firstAt, MAX(e.occurred_at) AS lastAt FROM usage_events e WHERE e.occurred_at >= ? AND e.context_id LIKE 'dsh-session:%' GROUP BY e.context_id ORDER BY lastAt DESC, events DESC LIMIT ?`, [fromIso, Math.min(Math.max(limit, 1), 500)]).map((row) => ({
+        return this.ctx.txnStore.sql(`SELECT e.context_id, group_concat(DISTINCT e.subject) AS subjects, group_concat(DISTINCT e.org) AS orgs, group_concat(DISTINCT e.resource) AS resources, COUNT(*) AS events, ${callsExpr} AS calls, ${tokensExpr('input_tokens')} AS inputTokens, ${tokensExpr('output_tokens')} AS outputTokens, ${tokensExpr('tokens')} AS toolTokens, COALESCE(SUM(CAST(json_extract(e.pricing_json, '$.cost_cents') AS INTEGER)), 0) AS cost_cents, MIN(e.occurred_at) AS firstAt, MAX(e.occurred_at) AS lastAt FROM usage_events e WHERE e.occurred_at >= ? AND e.context_id LIKE 'dsh-session:%' GROUP BY e.context_id ORDER BY lastAt DESC, events DESC LIMIT ?`, [fromIso, Math.min(Math.max(limit, 1), 500)]).map((row) => ({
             contextId: row.context_id,
             subjects: String(row.subjects ?? '').split(',').filter(Boolean),
             orgs: String(row.orgs ?? '').split(',').filter(Boolean),
@@ -570,6 +573,7 @@ export class UsageService extends Service {
             calls: Number(row.calls) || 0,
             inputTokens: Number(row.inputTokens) || 0,
             outputTokens: Number(row.outputTokens) || 0,
+            toolTokens: Number(row.toolTokens) || 0,
             cost_cents: Number(row.cost_cents) || 0,
             firstAt: String(row.firstAt),
             lastAt: String(row.lastAt),

@@ -767,6 +767,10 @@ const COMMANDS = {
         // 令牌口径见 tokenGuide——本命令不代发，避免长令牌经 stdout/日志扩散）
         if (!id) fail(t('用法：mcp dsh-config <服务ID或slug>'))
         const data = await call('GET', `/api/mcp/services/${id}/dsh-config`)
+        // 机器可读分支（2026-12-28 验收修复）：--output json 时 stdout 只有纯净 JSON，令牌口径随
+        // tokenGuide 一并下发；人类提示不进 stdout——与全 CLI「避免破坏管道消费」口径一致
+        // （此前 json 模式仍混排 4 行提示 + ✔ 行，整体 JSON.parse 失败）
+        if (OUTPUT === 'json') { out({ mcpServers: data.mcpServers, tokenGuide: data.tokenGuide, sessionHeader: data.sessionHeader, service: data.service }); return }
         console.log(JSON.stringify({ mcpServers: data.mcpServers }, null, 2))
         console.log(t('获取令牌（Authorization 占位替换）：'))
         console.log(`  ${data.tokenGuide.pat}`)

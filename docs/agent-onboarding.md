@@ -168,6 +168,18 @@
      调用记 platform:modelgw-stream（calls 单米）——token 未知不写 0。
    - 令牌口径与 4.6 dsh 接入一致（PAT / client-credentials；aud 绑定的委托令牌会被
      403 TOKEN_AUDIENCE_MISMATCH 拒绝，不得跨面串用）。
+   - 已知限制（2026-12-28 实机验收，dsh 0.2.2-rc.5，独立形态与 /rq 挂载形态各验一遍）：
+     ① `tools` / `tool_choice` 属子集外字段，会被剥离（`x-ybk-ignored-fields` 回执），上游收不到
+       工具定义、模型无法产生 tool_calls——agent 宿主经模型桥**只支持纯对话**：宿主内置工具与
+       MCP 工具都无法由模型经模型桥触发（dsh 的 MCP 客户端可经数据面正常列出工具，但模型不会
+       调用）。宿主常用的 `max_completion_tokens` 亦不透传（本面只认 `max_tokens`）。
+     ② 内置角色中仅「平台超级管理员」持有 `modelgw.invoke`：成员（开发者 / 普通用户）直接使用会
+       得 403 INSUFFICIENT_PERMISSION（dsh 以 AUTH 错误退出），需管理员先为其角色加该权限点。
+     ③ dsh 不内建发送动态会话头：`llm-pi-ai` 的 provider `headers` 与 MCP server `headers` 都是
+       静态串，按 4.6 第 3 步只能配置固定标签；要带「真实 dsh 会话 id」需 dsh 侧插件挂
+       `llm-pi-ai/request-headers` 水帘（MCP 请求侧无对应机制）。
+     ④ 流式请求的治理拒绝 / 上游失败发生在首字节之前，按真实状态码回 OpenAI 错误体
+       （403 / 404 / 429 / 5xx）；流开始后的上游中断只能以 SSE 错误帧收尾。
 
 4.7 资产获取与使用凭证提报（使用平台 skill / MCP 后必做，2026-10-31 起）：
    完整链路：登记（步骤1）→ 获取资产（=授权）→ 使用 → 逐次提报使用凭证。使用凭证是资产经营侧的

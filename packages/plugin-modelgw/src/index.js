@@ -488,6 +488,20 @@ export class ModelGatewayService extends Service {
             throw error;
         }
     }
+    /**
+     * 上游传输错误归一（非流式 invokeOnce 与流式 invokeStreamOnce 共用，2026-12-28 验收修复抽单点）：
+     * HTTP 非 2xx 的 kind='http' 错误原样抛；AbortError → kind='timeout'（文案取各自超时口径）；
+     * 其余（连接被拒 / DNS / 流中断开 / 非 JSON 响应体…）→ kind='network'。协议翻译层（OpenAI 兼容面）
+     * 据 kind 映射 504 UPSTREAM_TIMEOUT / 502 UPSTREAM_UNAVAILABLE。
+     */
+    wrapTransportError(error, timeoutMs, timeoutMessage) {
+        if (error instanceof Error && error.kind === 'http')
+            return error;
+        const isAbort = error instanceof Error && error.name === 'AbortError';
+        const wrapped = new Error(isAbort ? timeoutMessage : error instanceof Error ? error.message : String(error));
+        wrapped.kind = isAbort ? 'timeout' : 'network';
+        return wrapped;
+    }
     async invokeOnce(model, input, timeoutMs) {
         const apiKey = model.apiKey.startsWith('env:') ? (process.env[model.apiKey.slice(4)] ?? '') : model.apiKey;
         const controller = new AbortController();
@@ -517,12 +531,7 @@ export class ModelGatewayService extends Service {
             payload = (await response.json());
         }
         catch (error) {
-            if (error instanceof Error && error.kind === 'http')
-                throw error;
-            const message = error instanceof Error ? (error.name === 'AbortError' ? t('模型调用超时（{ms}ms）', { ms: timeoutMs }) : error.message) : String(error);
-            const wrapped = new Error(message);
-            wrapped.kind = error instanceof Error && error.name === 'AbortError' ? 'timeout' : 'network';
-            throw wrapped;
+            throw this.wrapTransportError(error, timeoutMs, t('模型调用超时（{ms}ms）', { ms: timeoutMs }));
         }
         finally {
             clearTimeout(timer);
@@ -591,8 +600,12 @@ export class ModelGatewayService extends Service {
      *
      * 超时：流式整体上限 STREAM_TIMEOUT_MS（默认 300s，MODELGW_STREAM_TIMEOUT_MS 可调，
      * 上限 600s 与 MCP callTimeoutMs 同帽）——流式没有「单轮 30s」语义，但必须有硬帽防挂死。
+     *
+     * onOpen（可选，2026-12-28 验收修复）：上游已应答 2xx、尚未下发首帧时回调一次——协议翻译层
+     * （OpenAI 兼容面）据此**延迟提交流式响应头**：治理拒绝 / 上游连接失败 / 上游非 2xx 都发生在
+     * 首字节之前，调用方此时仍可按真实状态码回错误体（而不是已写出 200 后只能补 SSE 错误帧）。
      */
-    async invokeStream(input, sink) {
+    async invokeStream(input, sink, onOpen) {
         // 治理链与 invoke() 完全一致（两处闸门取交集，§9.5）：受管判定 → 有效密级 → 渠道校验 → 分级 → 预算
         const work = await this.gateManagedModelCall(input.caller, input.model, input.work);
         const effectiveInput = work
@@ -613,10 +626,10 @@ export class ModelGatewayService extends Service {
             this.recordTelemetry({ model: model.slug, ok: false, latencyMs: 0, outputTokens: 0, error: t('预算熔断：{message}', { message: error instanceof Error ? error.message : String(error) }) });
             throw error;
         }
-        return this.invokeStreamOnce(model, effectiveInput, sink);
+        return this.invokeStreamOnce(model, effectiveInput, sink, onOpen);
     }
     /** 流式单渠道执行：SSE 帧透传 + 末帧 usage 实测计量（口径见 invokeStream 头注）。 */
-    async invokeStreamOnce(model, input, sink) {
+    async invokeStreamOnce(model, input, sink, onOpen) {
         // #17 同款 fail-fast：组织归属先于上游调用校验（先花钱后报错且成本未入账，不可接受）
         if (!input.orgId?.trim()) {
             throw new Error(t('模型调用缺少组织归属（orgId 必填）：调用方须解析主体/部门/平台根组织后重试（#17 fail-fast）'));
@@ -653,6 +666,11 @@ export class ModelGatewayService extends Service {
                 error.kind = 'network';
                 throw error;
             }
+            // 上游已应答 2xx：此刻才让调用方提交流式响应头（提交失败不归入上游错误，不影响计量口径）
+            try {
+                onOpen?.();
+            }
+            catch { /* 调用方响应已不可写：流照常走完并计量 */ }
             // SSE 帧边界切分：按空行（\n\n）分帧原样透传；帧内 data: 行尝试解析 usage（OpenAI 惯例
             // 末帧 choices=[] 且带 usage；不依赖该形态，任何帧里出现 usage 都捕获一次）。
             let buffer = '';
@@ -684,11 +702,14 @@ export class ModelGatewayService extends Service {
                 sink(buffer);
         }
         catch (error) {
+            // 与 invokeOnce 同口径包装：超时/网络错误带 kind（协议翻译层据此映射 504/502，
+            // 此前流式分支裸抛 fetch 原始错误，OpenAI 面只能回 500 INTERNAL_ERROR）
+            const failure = this.wrapTransportError(error, timeoutMs, t('模型流式调用超时（{ms}ms）', { ms: timeoutMs }));
             this.recordTelemetry({
                 model: model.slug, ok: false, latencyMs: Date.now() - startedAt, outputTokens: usage?.completion_tokens ?? 0,
-                error: error instanceof Error ? (error.name === 'AbortError' ? t('模型流式调用超时（{ms}ms）', { ms: timeoutMs }) : error.message) : String(error),
+                error: failure.message,
             });
-            throw error;
+            throw failure;
         }
         finally {
             clearTimeout(timer);

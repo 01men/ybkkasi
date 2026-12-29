@@ -51,7 +51,7 @@
     "lint:cjk": "node scripts/lint-cjk-coverage.mjs",
     "lint:i18n": "node scripts/lint-i18n-coverage.mjs",
     "test:contracts": "node --experimental-strip-types packages/plugin-dsh-bridge/tests/host-bridge.contract.mjs && node --experimental-strip-types packages/plugin-rq-card/tests/host-bridge.contract.mjs",
-    "build": "npx -y typescript@5.8.3 tsc -p tsconfig.build.json"
+    "build": "npx -y -p typescript@5.8.3 tsc -p tsconfig.build.json"
   },
   "engines": {
     "node": ">=22.6"

@@ -295,6 +295,7 @@
   "messages 必填（非空数组，逐条含 role 字符串）": "messages est requis (tableau non vide, chaque élément avec une chaîne role)",
   "x-ybk-data-class 仅接受 public/internal/secret": "x-ybk-data-class n’accepte que public/internal/secret",
   "调用者无可归属组织，且平台无根组织——请配置 x-ybk-org 或为调用主体登记组织归属": "L'appelant n'a aucune organisation et la plateforme n'a pas d'org racine — définissez x-ybk-org ou enregistrez une organisation pour l'appelant",
+  "x-ybk-org 指定的组织未登记：{org}": "L'organisation indiquée par x-ybk-org n'est pas enregistrée : {org}",
   "模型上游未返回流式响应体": "L'amont du modèle n'a pas renvoyé de corps en flux",
   "模型流式调用超时（{ms}ms）": "Expiration de l'appel en flux du modèle ({ms}ms)"
 }

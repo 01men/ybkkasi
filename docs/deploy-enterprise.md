@@ -257,12 +257,19 @@ pnpm dsh web --patch /tmp/ops-overlay.yml
 
 1. **模型桥**：dsh 模型配置 `base_url` 指向实例 `/v1`（挂载形态 `/rq/v1`），`api_key` 用个人接入令牌
    （控制台「我的接入」签发 PAT，仅限本人，默认 30 天；机器实例用 client-credentials 2h 令牌）。
-   先 `GET /v1/models` 验证目录可见，再 `POST /v1/chat/completions`（流式/非流式均可）——
-   每次调用过平台的数据分级路由与预算熔断，token 实测入账。
+   前提：令牌所属主体须持有 `modelgw.invoke`——内置角色里只有「平台超级管理员」具备，成员使用前
+   需管理员为其角色加该权限点。先 `GET /v1/models` 验证目录可见，再 `POST /v1/chat/completions`
+   （流式/非流式均可）——每次调用过平台的数据分级路由与预算熔断，token 实测入账。
 2. **工具面**：`node cli/dshctl.mjs mcp dsh-config <服务ID或slug>` 生成 mcp.json 片段粘进 dsh 的
    MCP 配置（或在控制台 MCP 服务详情取）；tools/list 按调用方权限组过滤，tools/call 过网关链。
 3. **会话归集**：两端调用头带 `x-ybk-session: <dsh 会话 id>`，控制台「数字员工 · dsh 会话」页
    （`GET /api/usage/dsh-sessions`）即按会话聚合调用量、tokens 与成本参考。
+
+> **实机验收口径（dsh 0.2.2-rc.5，2026-12-28）**：三步中的「模型桥对话」「MCP 工具列出」「会话
+> 归集」在独立形态与 `/rq` 挂载形态下均已用真实 dsh 跑通。三点须提前知道：① 模型桥目前不透传
+> `tools`，宿主经模型桥只做纯对话，模型不会调用工具（含 MCP 工具）；② 成员角色默认没有
+> `modelgw.invoke`；③ dsh 侧只能配置静态 `x-ybk-session`，带真实会话 id 需 dsh 插件。细节与
+> 建议见 [agent-onboarding.md §4.6a](agent-onboarding.md)。
 
 验收（结构判据，任何实例照做应得同样结果）：
 

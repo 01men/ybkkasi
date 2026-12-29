@@ -1987,6 +1987,8 @@ try {
       let raw = ''
       for await (const chunk of req) raw += chunk
       const p = JSON.parse(raw || '{}')
+      // 验收修复回归（2026-12-28）：上游首字节前 HTTP 500（流式/非流式同形）——OpenAI 面须回非 2xx 错误体
+      if (p.model?.endsWith('-err500')) { res.writeHead(500, { 'content-type': 'application/json' }); res.end(JSON.stringify({ error: { message: 'stub upstream exploded' } })); return }
       if (p.stream) {
         res.writeHead(200, { 'content-type': 'text/event-stream' })
         const frames = [
@@ -2003,9 +2005,11 @@ try {
     })
     await new Promise((resolve) => p0Stub.listen(0, '127.0.0.1', resolve))
     const p0Port = p0Stub.address().port
-    for (const slug of ['ds-stub-openai', 'ds-stub-openai-nou']) {
-      await api('POST', '/api/modelgw/models', { token: admin, body: { slug, displayName: `OpenAI 兼容面自测（${slug}）`, provider: 'stub', endpoint: `http://127.0.0.1:${p0Port}/v1`, apiKey: 'stub-key', costCentsPerKTokens: 0 } })
+    for (const slug of ['ds-stub-openai', 'ds-stub-openai-nou', 'ds-stub-openai-err500', 'ds-stub-openai-public']) {
+      await api('POST', '/api/modelgw/models', { token: admin, body: { slug, displayName: `OpenAI 兼容面自测（${slug}）`, provider: 'stub', endpoint: `http://127.0.0.1:${p0Port}/v1`, apiKey: 'stub-key', costCentsPerKTokens: 0, ...(slug.endsWith('-public') ? { dataClassLimit: 'public' } : {}) } })
     }
+    // 上游不可达（本机 1 端口无监听，与 deadSvc 同惯例）：验证传输错误按 kind 包装 → 502
+    await api('POST', '/api/modelgw/models', { token: admin, body: { slug: 'ds-stub-openai-dead', displayName: 'OpenAI 兼容面自测（上游不可达）', provider: 'stub', endpoint: 'http://127.0.0.1:1/v1', apiKey: 'stub-key', costCentsPerKTokens: 0 } })
 
     // -- 鉴权负例（自校验面，OpenAI 错误体形态） --------------------------------
     const v1Anon = await rawReq('GET', '/v1/models')
@@ -2094,6 +2098,47 @@ try {
       body: JSON.stringify({ model: 'ghost-openai', messages: [{ role: 'user', content: 'x' }] }),
     })
     check('P0-1：模型不存在 404（MODEL_NOT_FOUND，不造假 completion）', ghostModel.status === 404 && JSON.parse(ghostModel.body).error?.code === 'MODEL_NOT_FOUND', ghostModel.body.slice(0, 200))
+
+    // -- 验收修复回归（2026-12-28）：流式模式下的治理拒绝 / 上游失败须回真实状态码 ----------------
+    // 此前 writeHead(200) 先行 → headersSent 恒 true，catch 的「首字节前失败」分支是死代码：越级 /
+    // 模型不存在 / 上游 5xx / 连接被拒一律退化成 HTTP 200 + SSE 错误帧（UPSTREAM_STREAM_ERROR）
+    const streamErr = async (body, headers = {}) => {
+      const r = await rawReq('POST', '/v1/chat/completions', {
+        headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json', ...headers },
+        body: JSON.stringify({ stream: true, messages: [{ role: 'user', content: '流式拒绝回归' }], ...body }),
+      })
+      let parsed = {}
+      try { parsed = JSON.parse(r.body) } catch { /* SSE 错误帧形态（旧缺陷）按无 code 处理 */ }
+      return { status: r.status, code: parsed.error?.code, ct: String(r.headers['content-type'] ?? ''), body: r.body }
+    }
+    const brief = (r) => JSON.stringify({ status: r.status, code: r.code, ct: r.ct, body: r.body.slice(0, 120) })
+    const sDeny = await streamErr({ model: 'ds-stub-openai-public' }, { 'x-ybk-data-class': 'secret' })
+    check('P0-1：流式越级拒绝按 OpenAI 错误体回 403 DATA_CLASS_DENIED（首字节前不写 200）',
+      sDeny.status === 403 && sDeny.code === 'DATA_CLASS_DENIED' && sDeny.ct.includes('application/json'), brief(sDeny))
+    const sGhost = await streamErr({ model: 'ghost-openai' })
+    check('P0-1：流式 model 不存在回 404 MODEL_NOT_FOUND（非 200+SSE 错误帧）',
+      sGhost.status === 404 && sGhost.code === 'MODEL_NOT_FOUND', brief(sGhost))
+    const sUpstream = await streamErr({ model: 'ds-stub-openai-err500' })
+    check('P0-1：流式上游首字节前 HTTP 500 → 500 UPSTREAM_ERROR（JSON 错误体，原因文案不吞）',
+      sUpstream.status === 500 && sUpstream.code === 'UPSTREAM_ERROR' && sUpstream.ct.includes('application/json') && /HTTP 500/.test(sUpstream.body), brief(sUpstream))
+    const sDead = await streamErr({ model: 'ds-stub-openai-dead' })
+    check('P0-1：流式上游连接被拒 → 502 UPSTREAM_UNAVAILABLE（传输错误按 kind 包装，此前裸抛只得 500）',
+      sDead.status === 502 && sDead.code === 'UPSTREAM_UNAVAILABLE', brief(sDead))
+    const nDead = await rawReq('POST', '/v1/chat/completions', {
+      headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: 'ds-stub-openai-dead', messages: [{ role: 'user', content: '非流式不可达' }] }),
+    })
+    check('P0-1：非流式上游连接被拒同样 502 UPSTREAM_UNAVAILABLE（wrapTransportError 单点口径不回归）',
+      nDead.status === 502 && JSON.parse(nDead.body).error?.code === 'UPSTREAM_UNAVAILABLE', nDead.body.slice(0, 200))
+    const badOrg = await rawReq('POST', '/v1/chat/completions', {
+      headers: { authorization: `Bearer ${admin}`, 'content-type': 'application/json', 'x-ybk-org': 'org_no_such_acceptance' },
+      body: JSON.stringify({ model: 'ds-stub-openai', messages: [{ role: 'user', content: '非法组织头' }] }),
+    })
+    check('P0-1：x-ybk-org 指定未登记组织 → 400 ORG_NOT_FOUND（不再静默忽略并回落根组织入账）',
+      badOrg.status === 400 && JSON.parse(badOrg.body).error?.code === 'ORG_NOT_FOUND', badOrg.body.slice(0, 200))
+    const sOk = await streamErr({ model: 'ds-stub-openai' })
+    check('P0-1：响应头延迟提交后正常流式不受影响（200 + text/event-stream + delta 帧 + [DONE]）',
+      sOk.status === 200 && sOk.ct.includes('text/event-stream') && sOk.body.includes('"delta"') && sOk.body.includes('data: [DONE]'), brief(sOk))
     p0Stub.close()
   }
 
@@ -2532,6 +2577,28 @@ try {
     const dpRow = (dpAgg.data?.sessions ?? []).find((row) => row.contextId === 'dsh-session:p0-dp-1')
     check('P0-3：数据面调用量按会话归集（resources 含 mcp:real-backend）',
       Boolean(dpRow) && dpRow.resources.includes('mcp:real-backend') && dpRow.calls >= 1, JSON.stringify(dpRow))
+    // 验收修复回归（2026-12-28）：MCP 数据面 meters 键为 calls+tokens，此前会话行只对 input/output 求和，
+    // 工具侧 token 整列漏计（模型 53 + 工具 4321 只显示 53）
+    check('P0-3：会话行 toolTokens 计入工具侧 tokens（MCP stub usage.totalTokens=4321）',
+      dpRow?.toolTokens === 4321 && dpRow.inputTokens === 0 && dpRow.outputTokens === 0, JSON.stringify(dpRow && { in: dpRow.inputTokens, out: dpRow.outputTokens, tool: dpRow.toolTokens }))
+    // CLI 机器可读分支：--output json 的 stdout 须为纯净 JSON（此前混排 4 行提示 + ✔ 行，整体 JSON.parse 失败）
+    const { execFileSync } = await import('node:child_process')
+    const cliJson = execFileSync(process.execPath, ['cli/dshctl.mjs', 'mcp', 'dsh-config', 'real-backend', '--output', 'json'], { cwd: process.cwd(), encoding: 'utf8', env: { ...process.env, DSHCTL_URL: BASE, DSHCTL_TOKEN: admin, DSHCTL_LANG: 'zh-CN' } })
+    let cliParsed = null
+    try { cliParsed = JSON.parse(cliJson) } catch { cliParsed = null }
+    check('P0-2：CLI mcp dsh-config --output json 输出纯净 JSON（可整体 JSON.parse，含 mcpServers 与三口径 tokenGuide）',
+      cliParsed?.mcpServers?.['real-backend']?.url?.endsWith('/mcp/services/real-backend') === true && Object.keys(cliParsed?.tokenGuide ?? {}).length === 3, cliJson.slice(0, 200))
+    // 前端源码绊线：页签节点不得经 outerHTML 序列化（onclick 丢失 → 7/30/90 天是死按钮）；配方卡正文须过 t()；
+    // 「最近活跃」须走 fmtTime（本地时区）——直接截 ISO 串显示的是 UTC，UTC+8 用户看到的时间早 8 小时
+    const workforceSrc = readFileSync(join(process.cwd(), 'packages/plugin-console/public/js/pages/workforce.js'), 'utf8')
+    const wfTabsBad = /\$\{\s*tabsMount\.outerHTML\s*\}/.test(workforceSrc) || !workforceSrc.includes('replaceWith(tabs)')
+    const wfRecipeBad = !['dsh 模型配置 base_url 指向本实例 {v1}', '{cmd} 生成 mcp.json 片段', '调用头带 {header}'].every((key) => workforceSrc.includes(`rqI18n.t('${key}`))
+    const wfTimeBad = !workforceSrc.includes('fmtTime(row.lastAt)') || /slice\(0, 19\)/.test(workforceSrc)
+    // 10 列表格在 1280 视口下超出卡片 ~170px：须经 .table-wrap 在卡片内横向滚动（否则表格溢出卡片、末两列被裁到视口外）
+    const wfOverflowBad = !/<div class="table-wrap">\s*<table class="tbl">/.test(workforceSrc)
+    check('P0-3：workforce.js 页签真实节点挂回（不经 outerHTML 序列化）且配方卡三步正文经 rqI18n.t（三语可译）；最近活跃走 fmtTime 本地时区；表格经 table-wrap 卡片内滚动',
+      !wfTabsBad && !wfRecipeBad && !wfTimeBad && !wfOverflowBad,
+      wfTabsBad ? 'outerHTML 序列化复活' : wfRecipeBad ? '配方卡文案未过 t()' : wfTimeBad ? '最近活跃未走 fmtTime（UTC 直显）' : wfOverflowBad ? '表格未包 table-wrap（溢出卡片）' : 'ok')
   }
 
   const deadSvc = await api('POST', '/api/mcp/services', { token: admin, body: { name: '不可达服务', slug: 'dead-backend', orgId: newOrg.data.id, endpoint: 'http://127.0.0.1:1/mcp', mode: 'external', exec: 'real', tools: [{ name: 'x', description: 'x', inputSchema: { type: 'object' }, riskLevel: 'read' }] } })

@@ -147,6 +147,8 @@ AI 原生组织需要在五个方面重塑生产关系，平台在每一项下�
 > 生成 `mcp.json` 片段接入 MCP 数据面。两端携带 `x-ybk-session: <dsh 会话 id>` 头，
 > 调用量按会话归集进控制台「数字员工 · dsh 会话」台账。配方见
 > [部署指南第三节](docs/deploy-enterprise.md)与 [Agent 接入指引 §4.6](docs/agent-onboarding.md)。
+> 当前边界（实机验收口径）：模型桥只透传对话字段、不透传 `tools`（宿主经模型桥只做纯对话，模型
+> 不会调用工具）；内置角色中仅平台超级管理员持有 `modelgw.invoke`；dsh 侧只能配置静态会话头。
 
 ## 面向 Agent 和开发者
 

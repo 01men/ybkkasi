@@ -129,6 +129,7 @@ The project ships a plugin bundle for the dsh `web` profile; the declared compat
 The mount places the console and API under the `/rq` prefix of the dsh web service. A remote dsh can also join an existing platform with a one-time enrollment code, with credentials and authorization scope managed by an administrator. Details are in the [deployment guide](deploy-enterprise.md).
 
 > **Bring dsh sessions under platform governance (since 2026-12-28):** point the dsh model bridge at the instance's OpenAI-compatible `/v1` (`/rq/v1` when mounted) with a personal access token (PAT, owner-only), and every call goes through the platform's auth → data-class routing → budget breaker → metering chain. For tools, `dshctl mcp dsh-config <service-id-or-slug>` emits the `mcp.json` snippet for the MCP data plane. Send the `x-ybk-session: <dsh session id>` header on either surface and usage is attributed per session in the console's "Digital employees · dsh sessions" ledger. Recipes: [deployment guide §3](deploy-enterprise.md) and [agent onboarding §4.6](agent-onboarding.md).
+> Current limits (measured on a real dsh 0.2.2-rc.5): the model bridge forwards conversation fields but not `tools` (a harness on the bridge can only chat — the model never calls tools); among built-in roles only the platform super-admin holds `modelgw.invoke`; dsh can only be configured with a static session header.
 
 ## For agents and developers
 

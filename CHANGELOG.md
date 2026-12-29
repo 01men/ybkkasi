@@ -40,6 +40,49 @@ REST 路由 521 → 523，落地页/加载屏/首页口径同步，`docs/ARCHITE
   各补治理路径说明；`docs/ARCHITECTURE.md` 接入面表新增 OpenAI 行、三处陈旧数字收敛为实测口径；
   ja README §2.3 指标表去固定化（对齐 zh/en 政策）。
 
+### P0 组合拼缝 · 验收修复（2026-12-28）
+
+对 P0 批次按 `docs/acceptance-p0-dsh-seam.md` 做了全量验收：门禁一轮 + 隔离实例黑盒（A/B/C 共 79 项）
++ 真实浏览器（控制台页三语）+ dsh 0.2.2-rc.5 实机（headless 与 `/rq` 挂载形态各一遍）。验收原文
+口径 A-V1~A-V11 / B-V1~B-V5 / C-V1~C-V5 全部通过；加严用例（流式模式下的治理拒绝、工具 token、
+实机抓包）与浏览器实测跑出以下缺陷，本节一并修复（新增 10 条断言，全量 2061 → 2071 条）：
+
+- **fix(modelgw)** 流式治理拒绝回真实状态码：此前 `writeHead(200)` 先行，`headersSent` 恒为 true，
+  `stream:true` 下越级 / 模型不存在 / 预算熔断 / 上游 5xx / 连接被拒一律退化成 HTTP 200 + SSE
+  错误帧（`UPSTREAM_STREAM_ERROR`）——治理本身有效（上游零调用、不入账），但按状态码判错的
+  OpenAI 客户端会把拒绝当成一条成功流。现 `invokeStream` 新增 `onOpen` 回调（上游应答 2xx 后触发），
+  OpenAI 面据此延迟提交响应头，首字节前的失败按 `mapError` 回 403 / 404 / 429 / 5xx。
+- **fix(modelgw)** 流式传输错误按 `kind` 包装（抽出 `wrapTransportError` 单点，非流式/流式共用）：
+  连接被拒 502 `UPSTREAM_UNAVAILABLE`、超时 504 `UPSTREAM_TIMEOUT`（此前流式分支裸抛 fetch 原始
+  错误，只能回 500 INTERNAL_ERROR）。
+- **fix(modelgw)** `x-ybk-org` 指向未登记组织 → 400 `ORG_NOT_FOUND`（此前静默忽略并回落平台根
+  组织入账——用量记到别的组织账上而调用方无感知）。
+- **fix(usage)** `GET /api/usage/dsh-sessions` 会话行新增 `toolTokens`（MCP 工具调用 `tokens` 米
+  求和，additive）：此前只对 `input_tokens`/`output_tokens` 求和，工具侧 token 整列漏计（同一会话
+  模型 53 + 工具 4321 tokens 只显示 53）。控制台页同步增列并计入总量。
+- **fix(console)** 「数字员工 · dsh 会话」页：7/30/90 天三个页签是死按钮（`tabRow` 节点经
+  `outerHTML` 序列化丢失 onclick，只能手改 URL 切窗口）→ 改为 innerHTML 写入后挂回真实节点；
+  接入配方三步正文补三语（此前只有小标题被翻译）；会话 ID 列限宽省略（128 字符 ID 会把其余列
+  挤出视口）；「最近活跃」改走 `fmtTime` 本地时区（此前直截 ISO 串显示 UTC，与其余页面的本地时间
+  口径不一致，UTC+8 用户看到的时间早 8 小时）；表格包 `.table-wrap` 在卡片内横向滚动（1280 视口下
+  10 列实宽 1172px 超出卡片 ~170px，此前表格溢出卡片、「成本参考 / 最近活跃」两列被裁到视口外、
+  「资源」列被挤成 3 行）。
+- **fix(cli)** `dshctl mcp dsh-config --output json` 输出纯净 JSON（含 `mcpServers` / `tokenGuide`），
+  此前混排 4 行人类提示 + ✔ 行，整体 `JSON.parse` 失败。
+- **fix(build)** `npm run build` 改 `npx -y -p typescript@5.8.3 tsc …`：原「包名 + 位置参数 bin」
+  写法在 npm 10.9 / 11 下报 `could not determine executable to run`（typescript 是双 bin 包，须显式
+  `-p`）；上面 12-27 小节记载的旧写法以本条为准。
+- **docs** 补实机验收口径（接入指引 §4.6a、部署指南 §3.1、三语 README）：模型桥不透传 `tools` /
+  `tool_choice`（agent 宿主经模型桥只支持纯对话，模型不会调用工具，含 MCP 工具）；内置角色仅
+  「平台超级管理员」持有 `modelgw.invoke`；dsh 侧只能配置静态 `x-ybk-session`（真实会话 id 需
+  dsh 插件挂 `llm-pi-ai/request-headers` 水帘）。`tools` 透传属能力缺口而非缺陷，待单独立项。
+- **docs** 挂载形态两处「待查」有了结论（#40）：① `contract.apiRoutes` 比独立实例少 8 条（实机
+  515 vs 523）= connect 插件的宿主角色端点（`enroll` / `heartbeat` / `codes`×3 / `clients` /
+  `clients/:id/disable|enable`）——`cordis.patch.yml` 在 dsh 安装形态配 `role: client`，只有
+  `role: host`（独立宿主默认）才注册，设计使然，非丢路由；② rq-card 浏览器半由 dsh
+  `client-modules` 按启动图 URL 下发（`/plugins/??@dsh-ops/plugin-rq-card/client.js&rev=<内容修订号>`，
+  实机 200），不带 `rev` 的裸路径按「非当前修订」404——与 `/rq` 宿主前缀无关。
+
 
 ### dsh 插件挂载：入口预编译为 `.js`，`dsh plugin add` 装完即可挂（2026-12-27）
 

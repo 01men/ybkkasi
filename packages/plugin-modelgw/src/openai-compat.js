@@ -159,7 +159,13 @@ export function apply(ctx) {
         // human→iam 用户组织；机器 agent→Agent 资源归属；external（connect 接入的 dsh 实例等）
         // 允许 x-ybk-org 显式指定（须为已登记组织 id）；缺省回落平台根组织（ops.ts 先例）
         const orgHeader = headerOf(exchange, 'x-ybk-org');
+        // 显式指定的归口组织必须已登记：此前未登记 id 被静默忽略并回落平台根组织——用量记到别的组织
+        // 账上而调用方毫无感知（与本面「子集外字段显式回执、非法头 400」的口径不一致）
         const orgByHeader = orgHeader !== '' ? ctx.iam.orgs().findOne((org) => org.id === orgHeader) : undefined;
+        if (orgHeader !== '' && !orgByHeader) {
+            failOpenAI(exchange, 400, 'ORG_NOT_FOUND', t('x-ybk-org 指定的组织未登记：{org}', { org: orgHeader }));
+            return;
+        }
         const orgId = (unified.kind === 'human' && unified.userId ? ctx.iam.users().get(unified.userId)?.orgId : undefined)
             ?? (unified.kind === 'agent' && unified.agentId ? ctx.resourceCore.get('agent', unified.agentId)?.orgId : undefined)
             ?? orgByHeader?.id
@@ -212,23 +218,38 @@ export function apply(ctx) {
         const res = exchange.res;
         let clientClosed = false;
         res.on('close', () => { clientClosed = true; });
-        res.writeHead(200, {
+        // 响应头延迟到「上游已应答 2xx」（onOpen）或首帧才提交。此前 writeHead(200) 先行 → headersSent
+        // 恒为 true，catch 里的「首字节前失败」分支是死代码：越级 / 熔断 / 模型不存在 / 上游 5xx /
+        // 连接被拒一律退化成 HTTP 200 + SSE 错误帧（UPSTREAM_STREAM_ERROR），按状态码判错的 OpenAI
+        // 客户端会把治理拒绝当成一条成功流。治理本身有效（上游零调用、不入账），错的是协议面。
+        const streamHeaders = {
             'content-type': 'text/event-stream; charset=utf-8',
             'cache-control': 'no-cache',
             'connection': 'keep-alive',
             'x-accel-buffering': 'no',
-        });
+        };
+        let opened = false;
+        const open = () => {
+            if (opened || clientClosed)
+                return;
+            opened = true;
+            res.writeHead(200, streamHeaders);
+        };
         try {
             await ctx.modelGateway.invokeStream(baseInput, (frame) => {
+                open();
                 if (!clientClosed && res.writable)
                     res.write(frame);
-            });
-            if (!clientClosed)
+            }, open);
+            if (!clientClosed) {
+                open();
                 res.end();
+            }
         }
         catch (error) {
-            // 首字节前失败：按 OpenAI 错误体返回；流中失败：SSE 错误帧收尾（客户端可感知中断原因）
-            if (!res.headersSent) {
+            // 首字节前失败：按 OpenAI 错误体返回（状态码经 mapError 语义映射）；流中失败：SSE 错误帧收尾
+            // （客户端可感知中断原因——响应头已发出，状态码不可再改）
+            if (!opened) {
                 const mapped = mapError(error);
                 failOpenAI(exchange, mapped.status, mapped.code, error instanceof Error ? error.message : String(error), mapped.type);
             }
