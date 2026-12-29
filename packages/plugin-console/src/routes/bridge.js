@@ -59,6 +59,11 @@ export function registerBridgeRoutes(ctx, deps) {
                 const name = fiber.name;
                 if (!name || /Service$/.test(name) || /-tools$/.test(name) || /-scope-adapter$/.test(name))
                     continue;
+                // 2026-12-30：插件内 ctx.plugin() 注册的子插件（非独立包）同样要排除。
+                // modelgw-openai-compat 由 plugin-modelgw 内部装配，多计一个会让 pluginCount 30→31，
+                // 与加载屏 29 个插件包、对外文案「30 个插件」打架（12-21 同类事故第二次）。
+                if (/-openai-compat$/.test(name))
+                    continue;
                 if (!plugins.includes(name))
                     plugins.push(name);
             }
