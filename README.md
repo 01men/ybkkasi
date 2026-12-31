@@ -167,8 +167,10 @@ AI 原生组织需要在五个方面重塑生产关系，平台在每一项下�
 > **没有账号也能试一次真实的登记。** 自助入驻通道 `POST /api/intake/apply` 免登录，
 > 三个端点（apply / status / claim）都只认「申请编号 + 一次性领取码」，领取码平台只存哈希。
 > 审批通过后资产以草稿形态进台账，拿到的是它自己的机器凭证——不需要找人代登记。
-> 接口与流程见[资产自助入驻指引](docs/asset-intake-guide.md)，线上实例可直接打开
+> 接口与流程见[资产自助入驻指引](docs/asset-intake-guide.md)，文档本身可在线看：
 > `https://demo.ybkkasi.com/docs/asset-intake-guide.md`。
+> ⚠️ 在线演示是只读实例（`DEMO_MODE=1`）：`apply` / `status` / `claim` 三个写端点一律返回
+> **405 `DEMO_READONLY`**，这条通道要在自己部署的实例上才能走通（见 `docs/deploy-enterprise.md`）。
 
 接口与工具数量随版本和调用方权限变化，不在本文档中固定——以目标实例的 `/api/openapi.json` 与 `/mcp` 返回为准。
 
