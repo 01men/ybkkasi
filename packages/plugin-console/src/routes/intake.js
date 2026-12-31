@@ -1,5 +1,6 @@
 import { generateSecret, newId, sha256Hex } from "../../../platform-core/src/index.js";
 import { t } from "../../../platform-i18n/src/index.js";
+import { isDemoMode } from "../demo-mode.js";
 export const INTAKE_KINDS = ['agent', 'app', 'mcp', 'skill'];
 const KIND_LABEL = { agent: 'Agent', app: 'AI 应用', mcp: 'MCP 服务', skill: 'Skill' };
 const APP_TYPES = ['web', 'h5', 'miniapp', 'desktop', 'api'];
@@ -299,6 +300,14 @@ export function registerIntakeRoutes(ctx, deps) {
     /** 公开路由：与 guarded 同款的「返回值即响应」语义（http.register 本身不发送返回值，需显式 exchange.ok）。 */
     const publicRoute = (method, path, handler, selfValidated = false) => {
         http.register(method, path, async (exchange) => {
+            // 演示只读闸门（DEMO_MODE=1）：/api/intake/* 在 PUBLIC_PATHS 中，index.ts 的访问控制中间件
+            // 在「公开路径直接放行」处就返回，走不到后面的演示只读分支 → 演示实例的公开入驻通道
+            // 仍是可写的（实测 POST /api/intake/apply 200 并在数据目录落 pending 申请单）。
+            // 与 docs/asset-intake-guide.md §5「演示模式写接口一律 405，公开通道同样关闭」对齐，此处补齐。
+            if (isDemoMode()) {
+                exchange.fail(405, 'DEMO_READONLY', t('演示模式为只读，不支持写操作。请自行部署后体验完整功能。'));
+                return;
+            }
             const result = await handler(exchange);
             if (!exchange.res.writableEnded)
                 exchange.ok(result);

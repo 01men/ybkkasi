@@ -9562,6 +9562,14 @@ try {
       check('演示态匿名写请求 405 DEMO_READONLY（纵深防御第二道闸）',
         demoAnonPost.status === 405 && demoAnonPost.json?.error?.code === 'DEMO_READONLY',
         JSON.stringify(demoAnonPost.json?.error ?? {}).slice(0, 160))
+      // 公开入驻通道（/api/intake/*）在 PUBLIC_PATHS 内先于演示分支放行，曾漏过只读闸门：
+      // 演示实例上 POST /api/intake/apply 实测 200 并落 pending 申请单（与 docs §5「公开通道同样关闭」相悖）。
+      const demoIntakeApply = await demoApi('POST', '/api/intake/apply', { body: { kind: 'skill', name: '演示拒绝入驻', content: '# x' } })
+      const demoIntakeStatus = await demoApi('POST', '/api/intake/status', { body: { applyId: 'itk_x', claimCode: 'ic_x' } })
+      const demoIntakeClaim = await demoApi('POST', '/api/intake/claim', { body: { applyId: 'itk_x', claimCode: 'ic_x' } })
+      check('演示态公开入驻通道同样 405 DEMO_READONLY（apply / status / claim 三端点）',
+        [demoIntakeApply, demoIntakeStatus, demoIntakeClaim].every((r) => r.status === 405 && r.json?.error?.code === 'DEMO_READONLY'),
+        [demoIntakeApply.status, demoIntakeStatus.status, demoIntakeClaim.status].join('/'))
       // 安全审查 P0-03（2026-10-31）：演示只读闸门覆盖真实登录会话——演示种子口令为公开
       // 仓库常量（Ybk@2026），登录态写能力即公网写能力。现约定：登录可用（读=匿名访客同款），
       // 写方法对 Bearer 会话同样 405，种子管理员亦无写权限（生产基线实例不受影响）。
