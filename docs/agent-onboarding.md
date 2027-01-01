@@ -367,7 +367,7 @@ Agent 凭证默认 scopes 不含 `console.login`，走不了）：
 
 ```bash
 # 统一形态；<token> 是机器凭证换来的令牌
-curl -s -X POST https://<平台地址>/mcp -H "Authorization: Bearer <token>" -H 'content-type: application/json' \
+curl -s -X POST http://<平台地址>/mcp -H "Authorization: Bearer <token>" -H 'content-type: application/json' \
   -d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"<工具名>","arguments":{...}}}'
 ```
 

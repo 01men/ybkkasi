@@ -6,7 +6,8 @@
 > （负责人自动为本人，无需领取码）。
 >
 > 下文示例里的 `<平台地址>` 指你自己部署的实例；按 `docs/deploy-enterprise.md` 起服务后默认是
-> `http://127.0.0.1:7300`。**在线演示 `demo.ybkkasi.com` 是只读实例，这三个写端点会返回 405
+> `http://127.0.0.1:7300`（示例因此一律用 `http://`；若你在前面挂了启用 TLS 的反向代理，自行改成 `https://`）。
+> **在线演示 `demo.ybkkasi.com` 是只读实例，这三个写端点会返回 405
 > `DEMO_READONLY`**，只能用来读接口说明，不能真的提交。
 
 平台上的四类资产都支持自助入驻：**Agent（数字员工）**、**AI 应用**、**MCP 服务**、**Skill**。
@@ -24,7 +25,7 @@ POST /api/intake/claim     审批通过后一次性领取凭证 ← applyId + �
 ## 1. 提交申请
 
 ```bash
-curl -X POST https://<平台地址>/api/intake/apply \
+curl -X POST http://<平台地址>/api/intake/apply \
   -H 'content-type: application/json' \
   -d '{
     "kind": "agent",
@@ -83,7 +84,7 @@ curl -X POST https://<平台地址>/api/intake/apply \
 ## 2. 查询进度
 
 ```bash
-curl -X POST https://<平台地址>/api/intake/status \
+curl -X POST http://<平台地址>/api/intake/status \
   -H 'content-type: application/json' \
   -d '{ "applyId": "itk_xxx", "claimCode": "ic_xxxxxxxx" }'
 ```
@@ -95,7 +96,7 @@ curl -X POST https://<平台地址>/api/intake/status \
 审批通过后（`status = approved`）：
 
 ```bash
-curl -X POST https://<平台地址>/api/intake/claim \
+curl -X POST http://<平台地址>/api/intake/claim \
   -H 'content-type: application/json' \
   -d '{ "applyId": "itk_xxx", "claimCode": "ic_xxxxxxxx" }'
 ```
